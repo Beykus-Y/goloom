@@ -265,6 +265,7 @@ func TestLocalPulseProtocol(t *testing.T) {
 	}
 
 	// A direct chat can use a GoLoom tool and deliver its receipt to the worker.
+	a.cfg.skills = "../../skills"
 	uid, chatID := id(), id()
 	if _, err := a.writeWorkspace(uid+"/"+chatID, "check.txt", strings.NewReader("ok"), false); err != nil {
 		t.Fatal(err)
@@ -277,6 +278,12 @@ func TestLocalPulseProtocol(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	answer, err := a.runAgent(ctx, newStream(recorder), authorize, user{ID: uid}, chatID, history, options)
 	if err != nil || answer != "verified edit" || !strings.Contains(recorder.Body.String(), "apply_diff") || !strings.Contains(recorder.Body.String(), "file_search") || !strings.Contains(recorder.Body.String(), "file_read") {
+		t.Fatal(err, answer)
+	}
+	options.session = a.pulseSession(uid, chatID, "relay", 1, model, "skill-test")
+	recorder = httptest.NewRecorder()
+	answer, err = a.runAgent(ctx, newStream(recorder), authorize, user{ID: uid}, chatID, []completionMessage{{Role: "user", Content: "Inventory of chat files"}}, options)
+	if err != nil || answer != "verified inventory" || !strings.Contains(recorder.Body.String(), "execute_skill") {
 		t.Fatal(err, answer)
 	}
 }

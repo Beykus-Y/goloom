@@ -8,7 +8,7 @@ export async function mountSkills(box,{api, renderMarkdown, errorText}) {
     return node;
   };
   const title=el('h3',null,'Навыки агента');
-  const help=el('p','muted','Это инструкции, установленные для GoLoom. Откройте навык, чтобы увидеть тот же текст, который может прочитать агент.');
+  const help=el('p','muted','Инструкции объясняют, как работать, а действия агент запускает прямо в чате. Открытие карточки ничего не выполняет.');
   const list=el('div','skill-list');
   const status=el('p','feedback','Загрузка навыков…');
   status.setAttribute('role','status');
@@ -20,7 +20,9 @@ export async function mountSkills(box,{api, renderMarkdown, errorText}) {
     for(const skill of skills){
       const item=el('details','skill-card'), summary=el('summary','skill-heading');
       const heading=el('span','skill-title',skill.title||skill.name);
-      summary.append(heading,el('code','skill-id',skill.name));
+      const action=skill.kind==='action';
+      summary.append(heading,el('span','skill-kind',action?'Действие':'Инструкция'),el('code','skill-id',skill.name));
+      if(action){const needs={workspace:'Файлы текущего чата',pulse_repo:'Pulse · нужен открытый репозиторий',approved_sandbox:'Песочница · нужно подтверждение кода'};summary.append(el('span','skill-requirement',needs[skill.requires]||'Выполняется в чате'));}
       if(skill.description) summary.append(el('span','skill-summary',skill.description));
       const body=el('div','skill-guide message-body');
       item.append(summary,body); list.append(item);

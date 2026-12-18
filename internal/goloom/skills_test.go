@@ -3,6 +3,7 @@ package goloom
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -89,11 +90,11 @@ func TestSkillsCatalogToolAndHTTPAgreement(t *testing.T) {
 
 	for _, n := range []string{"../plain", "loose.sh", "catalog/tool.sh", "link", "directory-link", "bad", "huge", "nul", "json-budget"} {
 		args, _ := json.Marshal(map[string]string{"name": n})
-		if got := a.executeSkill(string(args)); !strings.HasPrefix(got, "Error:") {
+		if got, _ := a.invokeSkill(ctx, u, chat, string(args), true, nil); !strings.HasPrefix(got, "Error:") {
 			t.Fatalf("%s: %s", n, got)
 		}
 	}
-	if got := a.executeSkill(`{"name":"catalog","run":true}`); !strings.HasPrefix(got, "Error:") {
+	if got, _ := a.invokeSkill(ctx, u, chat, `{"name":"catalog","run":true}`, true, nil); !strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
 	}
 	for _, path := range []string{"/api/skills", "/api/skills/plain"} {
@@ -113,4 +114,108 @@ func TestInstalledGitAndWorkspaceGuides(t *testing.T) {
 			t.Fatalf("%s: %v", name, e)
 		}
 	}
+}
+
+func TestSkillActionsDispatchAndIsolation(t *testing.T) {
+	a := dummy(t)
+	a.cfg.skills = "../../skills"
+	ctx := context.Background()
+	u := user{ID: id(), sessionID: id()}
+	c := id()
+	other := user{ID: id()}
+	if _, e := a.writeWorkspace(u.ID+"/"+c, "mine.txt", strings.NewReader("AB"), false); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := a.writeWorkspace(other.ID+"/"+c, "other.txt", strings.NewReader("hidden"), false); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := a.writeWorkspace(u.ID+"/"+id(), "another.txt", strings.NewReader("hidden"), false); e != nil {
+		t.Fatal(e)
+	}
+	call := func(args string, pulse bool) string {
+		tc := pulseFixtureCall("execute_skill", args)
+		if pulse {
+			s, _ := a.pulseWorkspaceTool(ctx, u, c, tc)
+			return s
+		}
+		return a.perform(ctx, u, c, tc)
+	}
+	for _, p := range []bool{false, true} {
+		s := call(`{"name":"workspace-inventory"}`, p)
+		if !strings.Contains(s, `"count":1`) || !strings.Contains(s, `"name":"mine.txt"`) || !strings.Contains(s, `"total_bytes":2`) || strings.Contains(s, "hidden") || strings.Contains(s, "other.txt") {
+			t.Fatal(s)
+		}
+		if g := call(`{"name":"workspace-inventory","mode":"read"}`, p); !strings.Contains(g, `"template"`) || strings.Contains(g, "mine.txt") {
+			t.Fatal(g)
+		}
+		var catalog struct {
+			Actions map[string]struct {
+				Supported bool `json:"supported_in_chat"`
+			}
+		}
+		if got := call(`{"name":"list"}`, p); json.Unmarshal([]byte(got), &catalog) != nil || len(catalog.Actions) != 3 || catalog.Actions["git-review"].Supported != p || catalog.Actions["bash-check"].Supported || !catalog.Actions["workspace-inventory"].Supported {
+			t.Fatal(got)
+		}
+		for _, args := range []string{`{"name":"bash-check"}`, `{"name":"bash-check","source":"pwd"}`, `{"name":"workspace-inventory","path":"../other"}`, `{"name":"git-workflow","mode":"run"}`, `{"name":"bash-check","mode":"read","cmd":"echo nope"}`, `{"name":"git-review","action":"push"}`, `{"name":"git-review","path":"../data"}`} {
+			if g := call(args, p); !strings.HasPrefix(g, "Error:") {
+				t.Fatalf("%s: %s", args, g)
+			}
+		}
+	}
+	if got := call(`{"name":"git-review"}`, false); !strings.Contains(got, "requires a Pulse") {
+		t.Fatal(got)
+	}
+	a.cfg.skills = t.TempDir()
+	if g := call(`{"name":"workspace-inventory"}`, true); !strings.Contains(g, "unknown or unavailable") {
+		t.Fatal(g)
+	}
+}
+
+func TestSkillBashRequiresSameSessionExactApproval(t *testing.T) {
+	a := dummy(t)
+	a.cfg.skills = "../../skills"
+	a.sandbox = &http.Client{Transport: neverSkillTransport{t}}
+	u := user{ID: id(), sessionID: id()}
+	chat := id()
+	s := newStream(httptest.NewRecorder())
+	seen := false
+	s.record = func(name string, raw json.RawMessage) error {
+		if name == "sandbox_approval" {
+			var v struct{ ID, Source, Tool, Skill string }
+			if json.Unmarshal(raw, &v) != nil || v.Tool != "bash_exec" || v.Source != bashCheckScript || v.Skill != "bash-check" {
+				t.Fatal(string(raw))
+			}
+			seen = true
+			deny := func(who user, code int) {
+				r := httptest.NewRequest("POST", "/", strings.NewReader(`{"approve":false}`))
+				r.Header.Set("Content-Type", "application/json")
+				r.SetPathValue("chat", chat)
+				r.SetPathValue("id", v.ID)
+				w := httptest.NewRecorder()
+				a.sandboxApprove(w, r, who)
+				if w.Code != code {
+					t.Fatalf("%s: %d", w.Body.String(), w.Code)
+				}
+			}
+			deny(user{ID: u.ID, sessionID: id()}, 404)
+			deny(u, 204)
+		}
+		return nil
+	}
+	got, _ := a.invokeSkill(context.Background(), u, chat, `{"name":"bash-check","mode":"run"}`, true, &s)
+	if !seen || !strings.Contains(got, `"state":"denied"`) {
+		t.Fatal(got)
+	}
+}
+
+type neverSkillTransport struct{ t *testing.T }
+
+func (n neverSkillTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && r.URL.Path == "/ready" {
+		h := make(http.Header)
+		h.Set("X-GoLoom-Sandbox", "offline-v1")
+		return &http.Response{StatusCode: http.StatusNoContent, Header: h, Body: http.NoBody}, nil
+	}
+	n.t.Fatal("sandbox ran without explicit approval")
+	return nil, nil
 }

@@ -25,7 +25,11 @@ type codingSearchPage struct {
 // the host. A remote path must be named explicitly inside the pinned snapshot.
 func (a *App) pulseFileSearch(ctx context.Context, u user, chat, args string) string {
 	var in struct{ Query, Path string }
-	if !decodeToolArgs(args, &in) || len(in.Query) == 0 || len(in.Query) > 256 || !utf8.ValidString(in.Query) || strings.ContainsAny(in.Query, "\x00\n\r") || (in.Path != "" && !codingPath(in.Path)) {
+	if !decodeToolArgs(args, &in) {
+		return "Error: invalid search arguments"
+	}
+	name, scoped := splitRepoToolPath(in.Path)
+	if len(in.Query) == 0 || len(in.Query) > 256 || !utf8.ValidString(in.Query) || strings.ContainsAny(in.Query, "\x00\n\r") || (in.Path != "" && !codingPath(name)) {
 		return "Error: provide a single nonempty literal query (up to 256 bytes) and an optional safe path"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -63,8 +67,8 @@ func (a *App) pulseFileSearch(ctx context.Context, u user, chat, args string) st
 			}
 		}
 	}
-	if strings.Contains(in.Path, "/") {
-		raw, _, _, e := a.readSource(ctx, u, chat, in.Path)
+	if scoped || strings.Contains(in.Path, "/") {
+		raw, _, _, e := a.readSource(ctx, u, chat, name)
 		if e != nil {
 			return "Error: " + e.Error()
 		}

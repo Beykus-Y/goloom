@@ -439,7 +439,8 @@ type agentOptions struct {
 
 func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizeProvider, u user, chat string, history []completionMessage, options agentOptions, artifacts ...*[]fileEntry) (string, error) {
 	var output strings.Builder
-	specs := a.specs()
+	sandboxState := a.checkSandbox(ctx) // per-turn: a broker restart/upgrade changes the tool schema hash in existing Pulse chats
+	specs := sandboxState.filterTools(a.specs())
 	if options.team != nil {
 		specs = append(specs, pulseSpec(options.team.model))
 	}
@@ -459,7 +460,7 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 		}
 		currentSpecs := specs
 		if kind == pulseKind {
-			currentSpecs = a.pulseWorkspaceSpecs()
+			currentSpecs = sandboxState.filterTools(a.pulseWorkspaceSpecs())
 		}
 		emit := func(delta string) error {
 			if len(delta)+output.Len() > 64<<10 {
@@ -516,6 +517,10 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 			var files []fileEntry
 			var imageParts []mediaPart
 			switch {
+			case (name == "sandbox_exec" || name == "bash_exec" || name == "python_exec") && !sandboxState.Ready:
+				result = "Error: " + sandboxState.Detail
+			case name == "execute_skill":
+				result, files = a.invokeSkill(ctx, u, chat, t.Function.Args, kind == pulseKind, &s)
 			case kind == pulseKind && name == "workspace_image":
 				if imageReceipts >= 2 || options.session == "" {
 					result = "Error: a live Pulse session is required; request at most two images per tool batch"
@@ -856,7 +861,8 @@ func readCompletionWithMedia(body io.Reader, delta func(string) error, audit *me
 }
 func (a *App) perform(ctx context.Context, u user, chat string, t toolCall) string {
 	if t.Function.Name == "execute_skill" {
-		return a.executeSkill(t.Function.Args)
+		v, _ := a.invokeSkill(ctx, u, chat, t.Function.Args, false, nil)
+		return v
 	}
 	var v struct {
 		Name    string `json:"name"`

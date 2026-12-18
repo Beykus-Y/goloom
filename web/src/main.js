@@ -699,7 +699,7 @@ function renderApprovals() {
   if (!client) return;
   const card=element('section','approval-card');
   card.append(element('strong',null,'Разрешить выполнение кода?'),element('p','muted',
-    (client.tool==='python_exec'?'Python':'Bash')+' · Только в песочнице этого чата, без сети.'));
+    (client.skill?'Навык '+client.skill+' · ':'')+(client.tool==='python_exec'?'Python':'Bash')+' · Только в песочнице этого чата, без сети.'));
   const code=element('pre','sandbox-output',client.source);
   card.append(code);
   const info=element('p','feedback');
@@ -733,7 +733,7 @@ function sandboxRequest(id,data) {
   if (typeof data?.id!=='string' || typeof data?.source!=='string' ||
       !['bash_exec','python_exec'].includes(data.tool)) return;
   const timeout=Math.min(300,Math.max(1,Number(data.expires_in_seconds)||1));
-  const client={id:data.id,chat:id,source:data.source,tool:data.tool,expires:Date.now()+1000*timeout};
+  const client={id:data.id,chat:id,source:data.source,tool:data.tool,skill:data.skill==='bash-check'?data.skill:'',expires:Date.now()+1000*timeout};
   state.approvals.set(id,client);
   if (state.active===id) {renderApprovals(); scrollFeed(true);}
   setTimeout(()=>{
@@ -770,7 +770,7 @@ function sandboxResult(id,data,output) {
 function toolStatus(data) {
   const name = {
     provider:'Модель', file_list:'Список файлов', file_read:'Чтение файла', file_write:'Запись файла',
-    memory_list:'Память', execute_skill:'Шаблон задачи', python_exec:'Песочница Python', bash_exec:'Песочница Bash',
+    memory_list:'Память', execute_skill:'Навык', python_exec:'Песочница Python', bash_exec:'Песочница Bash',
   }[data.name] ?? 'Инструмент';
   const action = {running:'в работе',waiting:'ожидает подтверждения',done:'готово',failed:'ошибка'}[data.state];
   return action ? name+' · '+action : 'Обрабатываем запрос…';
@@ -878,7 +878,8 @@ async function files() {
   container.innerHTML = `<p class="muted">Ассистент видит файлы этого чата. Загружайте только то, что хотите использовать в текущей переписке.</p>
     <form class="upload"><label>Выберите файл<input type="file" name="file" required></label><button type="submit" class="button primary">Загрузить</button><label class="git-confirm upload-replace"><input type="checkbox" name="replace"> Заменить файл с таким же именем</label></form>
     <p class="feedback" aria-live="polite"></p><ul class="file-list"></ul><div class="file-actions"><button class="link-button" id="refresh-files" type="button">Обновить список</button><button class="link-button" id="git-workspace" type="button">Git в этом чате</button></div>
-    <details class="sandbox-actions"><summary>Дополнительно: запуск в песочнице</summary>
+    <details class="sandbox-actions"><summary>Bash и Python в песочнице</summary>
+      <p class="feedback" data-sandbox-state role="status">Проверяем подключение…</p>
       <p class="muted">Запускается только код из поля ниже, в папке этого чата и без доступа к сети. Песочницу должен включить администратор.</p>
       <form class="settings-form" id="sandbox-form">
         <label>Язык <select name="tool"><option value="python_exec">Python</option><option value="bash_exec">Bash</option></select></label>
@@ -921,6 +922,18 @@ async function files() {
   };
   const sandboxForm = q('#sandbox-form',container);
   const sandboxInfo = q('.feedback',sandboxForm), sandboxOut = q('.sandbox-output',sandboxForm);
+  const statusBox=q('[data-sandbox-state]',container), runButton=q('[type=submit]',sandboxForm);
+  runButton.disabled=true;
+  const refreshSandbox=async () => {
+    try {
+      const status=await api('/sandbox/status');
+      if(!container.isConnected)return;
+      statusBox.textContent=status.detail;
+      runButton.disabled=!status.ready;
+    } catch(e) {statusBox.textContent=errors(e);runButton.disabled=true;}
+  };
+  q('.sandbox-actions',container).addEventListener('toggle',event=>{if(event.target.open)void refreshSandbox();});
+
   sandboxForm.onsubmit = event => {
     event.preventDefault();
     const {tool,source} = Object.fromEntries(new FormData(sandboxForm));
@@ -1311,7 +1324,7 @@ async function gitWorkspace(id) {
   function importForm() {
     const wrapper = element('div');
     wrapper.innerHTML = `<h3>Импортировать снимок репозитория</h3>
-      <p class="muted">Открывает снимок публичного репозитория в пустом чате. Исходники во вложенных папках подгружаются по запросу.</p>
+      <p class="muted">Подключает снимок публичного репозитория к этому чату. Ранее загруженные файлы сохраняются и не попадут в коммит. Исходники во вложенных папках подгружаются по запросу.</p>
       <form class="settings-form">
         <label>Репозиторий ${config.public_read ? '<input name="repo" maxlength="140" autocomplete="off" spellcheck="false" placeholder="владелец/репозиторий" required>' : '<select name="repo" required></select>'}</label>
         <label>Ветка <input name="branch" value="main" maxlength="200" required></label>
@@ -1339,7 +1352,9 @@ async function gitWorkspace(id) {
           const result = await api(endpoint+'/import',{method:'POST',body:{repo,branch}});
           if (!live()) return;
           await Promise.all([refresh(),refreshFileStrip(id)]);
-          if (live() && Number.isInteger(result?.imported)) {
+          if (live() && Number.isInteger(result?.available)) {
+            feedback(info,'Снимок подключён. Файлов в корне доступно: '+result.available+'. Вложения чата не изменились.');
+          } else if (live() && Number.isInteger(result?.imported)) {
             feedback(info,'Импортировано: '+result.imported+' · Пропущено: '+(result.skipped ?? 0)+'.');
           }
         } catch(e) { if (live()) feedback(info,errors(e),'error'); }

@@ -1,0 +1,39 @@
+# Optional rootless execution, preserving the existing Compose workspace volume.
+# Do not combine with compose.sandbox.yml (legacy host-broker/bind deployment).
+services:
+  goloom:
+    environment:
+      GOLOOM_SANDBOX_SOCKET: /run/goloom-shell/sandbox.sock
+      GOLOOM_SANDBOX_TOKEN: ${GOLOOM_MANAGED_BROKER_TOKEN:?Run scripts/prepare-sandbox.sh}
+    volumes:
+      - broker-ipc:/run/goloom-shell:ro
+  sandbox-broker:
+    build:
+      context: .
+      target: sandbox-broker
+    user: "10001:10001"
+    group_add: ["${GOLOOM_MANAGED_SOCKET_GID:?Run scripts/prepare-sandbox.sh}"]
+    environment:
+      GOLOOM_ROOTLESS_DOCKER_SOCKET: /run/worker-engine.sock
+      GOLOOM_SANDBOX_IMAGE_ID: ${GOLOOM_MANAGED_WORKER_ID:?Run scripts/prepare-sandbox.sh}
+      GOLOOM_WORKSPACES_DIR: /app/workspaces
+      GOLOOM_SANDBOX_SOCKET: /run/goloom-shell/sandbox.sock
+      GOLOOM_SANDBOX_TOKEN: ${GOLOOM_MANAGED_BROKER_TOKEN:?Run scripts/prepare-sandbox.sh}
+    volumes:
+      - workspace:/app/workspaces
+      - broker-ipc:/run/goloom-shell
+      - type: bind
+        source: ${GOLOOM_MANAGED_ROOTLESS_SOCKET:?Run scripts/prepare-sandbox.sh}
+        target: /run/worker-engine.sock
+        read_only: true
+        bind:
+          create_host_path: false
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    restart: unless-stopped
+volumes:
+  broker-ipc:

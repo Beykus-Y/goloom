@@ -80,6 +80,7 @@ func (a *App) gitInspect(ctx context.Context, u user, chat, raw string) string {
 		return "Error: unknown GitHub action"
 	}
 	if in.Action == "diff" {
+		in.Path, _ = splitRepoToolPath(in.Path)
 		if (!fileName(in.Path) && !sourcePath(in.Path)) || !sourceVisible(in.Path) {
 			return "Error: diff requires a valid changed path"
 		}

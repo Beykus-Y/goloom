@@ -187,6 +187,7 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS provider_model_choices (owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider_id text NOT NULL REFERENCES providers(id) ON DELETE CASCADE, models jsonb NOT NULL DEFAULT '[]', PRIMARY KEY(owner_id,provider_id))`,
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
+		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS isolated boolean NOT NULL DEFAULT false`,
 		`CREATE TABLE IF NOT EXISTS git_source_edits(chat_id text NOT NULL REFERENCES git_workspaces(chat_id) ON DELETE CASCADE,path text NOT NULL,base_blob text NOT NULL,body bytea NOT NULL CHECK(octet_length(body)<=262144),PRIMARY KEY(chat_id,path))`,
 		`CREATE TABLE IF NOT EXISTS memories (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 	}
@@ -226,6 +227,7 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/chats/{chat}/git/status", a.auth(a.gitStatus))
 	m.Handle("GET /api/chats/{chat}/git/diff", a.auth(a.gitDiff))
 	m.Handle("POST /api/chats/{chat}/git/push", a.auth(a.gitPush))
+	m.Handle("GET /api/sandbox/status", a.auth(a.sandboxStatusHTTP))
 	m.Handle("POST /api/chats/{chat}/sandbox", a.auth(a.sandboxRun))
 	m.Handle("POST /api/chats/{chat}/sandbox-approval/{id}", a.auth(a.sandboxApprove))
 	m.Handle("POST /api/chats/{chat}/web-fetch", a.auth(a.fetchPage))

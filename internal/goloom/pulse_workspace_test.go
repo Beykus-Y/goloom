@@ -121,9 +121,21 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 					}
 				}
 			}
-			if json.NewDecoder(r.Body).Decode(&in) != nil || r.Method != "POST" || in.Variables.Input.Expected != head || len(in.Variables.Input.Changes.Additions) != 2 {
+			if json.NewDecoder(r.Body).Decode(&in) != nil || r.Method != "POST" || in.Variables.Input.Expected != head || len(in.Variables.Input.Changes.Additions) != 3 {
 				t.Error("wrong approved changes")
 			}
+			expected := map[string]string{"new.txt": "y\n", "README.md": "alpha\nchanged\n", "src/main.go": "alpha\nnested edit\n"}
+			for _, f := range in.Variables.Input.Changes.Additions {
+				v, ok := expected[f.Path]
+				if !ok || f.Contents != base64.StdEncoding.EncodeToString([]byte(v)) {
+					t.Fatalf("unexpected publication path or bytes: %q", f.Path)
+				}
+				delete(expected, f.Path)
+			}
+			if len(expected) != 0 {
+				t.Error("missing approved source changes")
+			}
+
 			reply(w, 200, map[string]any{"data": map[string]any{"createCommitOnBranch": map[string]any{"commit": map[string]any{"oid": nextHead}}}})
 		case "/repos/fixture/project/git/blobs/" + blob:
 			reply(w, 200, map[string]any{"content": base64.StdEncoding.EncodeToString(content), "sha": blob, "size": len(content), "encoding": "base64"})
@@ -149,6 +161,13 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 		got, _ := a.pulseWorkspaceTool(ctx, u, room.ID, pulseFixtureCall(name, arg))
 		return got
 	}
+	// Real chat already has attachments, including one named after a tracked file.
+	dir := u.ID + "/" + room.ID
+	for name, data := range map[string]string{"portrait.png": "private PNG bytes", "README.md": "PRIVATE attachment", "repo": "preserve sandbox namespace collision"} {
+		if _, e := a.writeWorkspace(dir, name, strings.NewReader(data), false); e != nil {
+			t.Fatal(e)
+		}
+	}
 	profile := parseAccess[gitProfile](t, apiAccess(t, h, "PUT", "/api/git/settings", `{"api_key":"offline-fixture-token"}`, ck, 200))
 	if !profile.PublicRead || !profile.Enabled || len(profile.Repos) != 0 || !profile.HasKey {
 		t.Fatal(profile)
@@ -156,8 +175,25 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	if got := run("repo_open", `{"repo":"fixture/private","ref":"main"}`); !strings.Contains(got, "matching public") {
 		t.Fatal(got)
 	}
-	if got := run("repo_open", `{"repo":"fixture/project","ref":"main"}`); !strings.Contains(got, head) || !strings.Contains(got, `"can_write":false`) {
+	if got := run("repo_open", `{"repo":"fixture/project","ref":"main"}`); !strings.Contains(got, head) || !strings.Contains(got, `"can_write":false`) || !strings.Contains(got, `"tool_path":"@repo/README.md"`) || !strings.Contains(got, `"/workspace/repo-2"`) {
 		t.Fatal(got)
+	}
+	if _, e := a.writeWorkspace(dir, "after.txt", strings.NewReader("private after open"), false); e != nil {
+		t.Fatal(e)
+	}
+	if got := run("github_sync", `{"action":"status"}`); !strings.Contains(got, `"changes":[]`) {
+		t.Fatal(got)
+	}
+	if got := run("file_read", `{"path":"README.md","start":1,"end":1}`); !strings.Contains(got, "PRIVATE attachment") {
+		t.Fatal(got)
+	}
+	if got := run("file_read", `{"path":"@repo/README.md","start":1,"end":2}`); !strings.Contains(got, "beta") || strings.Contains(got, "PRIVATE") {
+		t.Fatal(got)
+	}
+	for _, p := range []string{"@repo/.git/config", "@repo/../../README.md", "@repo/src/escape", "@repo/portrait.png"} {
+		if got := run("file_read", fmt.Sprintf(`{"path":%q,"start":1,"end":1}`, p)); !strings.HasPrefix(got, "Error:") {
+			t.Fatal(p, got)
+		}
 	}
 	if got := run("repo_open", `{"repo":"fixture/project","ref":"main","path":"src"}`); !strings.Contains(got, "main.go") || strings.Contains(got, ".env") || strings.Contains(got, "escape") || strings.Contains(got, "module") {
 		t.Fatal(got)
@@ -193,7 +229,7 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 				Data []byte
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Sources) != 1 || body.Sources[0].Name != "src/main.go" || string(body.Sources[0].Data) != "alpha\nnested edit\n" {
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Sources) != 2 || body.Sources[0].Name != "repo-2/README.md" || string(body.Sources[0].Data) != string(content) || body.Sources[1].Name != "repo-2/src/main.go" || string(body.Sources[1].Data) != "alpha\nnested edit\n" {
 			t.Errorf("wrong sandbox selection: %#v", body)
 		}
 		reply(w, 200, sandboxResult{ExitCode: 0})
@@ -201,15 +237,15 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	defer broker.Close()
 	a.sandbox = &http.Client{Transport: fixtureTransport{broker.URL, broker.Client()}}
 	route := "/api/chats/" + room.ID
-	apiAccess(t, h, "POST", route+"/sandbox", `{"tool":"bash_exec","source":"cat src/main.go"}`, ck, 200)
+	apiAccess(t, h, "POST", route+"/sandbox", `{"tool":"bash_exec","source":"cat repo-2/src/main.go"}`, ck, 200)
 	if diff := apiAccess(t, h, "GET", route+"/git/diff?name=src%2Fmain.go", "", ck, 200).Body.String(); !strings.Contains(diff, "+nested edit") || !strings.Contains(diff, "-beta") {
 		t.Fatal(diff)
 	}
 
-	if got := run("file_edit", `{"path":"README.md","old_str":"beta","new_str":"changed"}`); strings.HasPrefix(got, "Error:") {
+	if got := run("file_edit", `{"path":"@repo/README.md","old_str":"beta","new_str":"changed"}`); strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
 	}
-	if got := run("file_read", `{"path":"README.md","start":2,"end":2}`); !strings.Contains(got, "changed") {
+	if got := run("file_read", `{"path":"@repo/README.md","start":2,"end":2}`); !strings.Contains(got, "changed") {
 		t.Fatal(got)
 	}
 	if got := run("github_sync", `{"action":"ci_status"}`); !strings.Contains(got, "success") {
@@ -217,6 +253,22 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	}
 	if got := run("github_sync", `{"action":"push"}`); !strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
+	}
+	for _, step := range []struct{ name, arg, want string }{
+		{"file_edit", `{"path":"@repo/new.txt","old_str":"","new_str":"x\n"}`, "new.txt"},
+		{"file_read", `{"path":"@repo/new.txt","start":1,"end":1}`, "x"},
+		{"file_edit", `{"path":"@repo/new.txt","old_str":"","new_str":"replacement"}`, "already exists"},
+		{"file_search", `{"path":"@repo/new.txt","query":"x"}`, "@repo/new.txt"},
+		{"apply_diff", `{"path":"@repo/new.txt","patch":"--- a/new.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-x\n+y\n"}`, "new.txt"},
+		{"github_sync", `{"action":"diff","path":"@repo/new.txt"}`, "+y"},
+		{"repo_open", `{"repo":"fixture/project","ref":"main"}`, "@repo/new.txt"},
+		{"file_edit", `{"path":"@repo/README.md","old_str":"","new_str":"do not replace"}`, "already exists"},
+		{"file_edit", `{"path":"@repo/src/escape","old_str":"","new_str":"do not replace symlink"}`, "already exists"},
+	} {
+		got := run(step.name, step.arg)
+		if !strings.Contains(got, step.want) {
+			t.Fatalf("%s %s => %s, expected %q", step.name, step.arg, got, step.want)
+		}
 	}
 	if mutations.Load() != 0 {
 		t.Fatal("model initiated a remote write")
@@ -232,7 +284,7 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 		}
 	}
 	status := parseAccess[gitStatus](t, apiAccess(t, h, "GET", route+"/git/status", "", ck, 200))
-	if len(status.Changes) != 2 || status.Changes[1].Name != "src/main.go" {
+	if len(status.Changes) != 3 || status.Changes[2].Name != "src/main.go" || status.Changes[1].Status != "new" {
 		t.Fatal(status)
 	}
 	body := fmt.Sprintf(`{"expected_head":%q,"preview_id":%q,"message":"explicit fixture","confirm":true}`, head, status.PreviewID)
@@ -242,6 +294,12 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	}
 	a.cfg.gitRepos = gitRepos("fixture/project") // explicitly enable this repo for the following write.
 	apiAccess(t, h, "POST", route+"/git/push", body, ck, 200)
+	if got := apiAccess(t, h, "GET", route+"/files/README.md", "", ck, 200).Body.String(); got != "PRIVATE attachment" {
+		t.Fatal("overwritten attachment", got)
+	}
+	if got := apiAccess(t, h, "GET", route+"/files/portrait.png", "", ck, 200).Body.String(); got != "private PNG bytes" {
+		t.Fatal("lost attachment", got)
+	}
 	if mutations.Load() != 1 {
 		t.Fatal("confirmation did not apply exactly once")
 	}

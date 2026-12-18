@@ -216,16 +216,21 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	req("POST", groute+"/import", `{"repo":"../not-valid","branch":"main"}`, ck1, 400)
 	req("POST", groute+"/import", `{"repo":"Fixture/Approved","branch":"main"}`, ck1, 201)
 	req("GET", groute+"/status", "", ck2, 404)
-	if got := req("GET", "/api/chats/"+gitChat.ID+"/files/README.md", "", ck1, 200).Body.String(); got != string(oldContent) {
-		t.Fatal(got)
+	req("GET", "/api/chats/"+gitChat.ID+"/files/README.md", "", ck1, 404) // source is not an attachment
+	owner := user{ID: strings.SplitN(crossOwnerDir(t, a, ctx, gitChat.ID), "/", 2)[0]}
+	read, _ := a.pulseWorkspaceTool(ctx, owner, gitChat.ID, pulseFixtureCall("file_read", `{"path":"@repo/README.md","start":1,"end":10}`))
+	if !strings.Contains(read, strings.TrimSpace(string(oldContent))) {
+		t.Fatal(read)
 	}
 	req("GET", "/api/chats/"+gitChat.ID+"/files/not-followed", "", ck1, 404)
 	var before gitStatus
 	if e = json.Unmarshal(req("GET", groute+"/status", "", ck1, 200).Body.Bytes(), &before); e != nil || len(before.Changes) != 0 {
 		t.Fatal(e, before)
 	}
-	if _, e = a.writeWorkspace(crossOwnerDir(t, a, ctx, gitChat.ID), "README.md", strings.NewReader("edited after fix\n"), true); e != nil {
-		t.Fatal(e)
+	replace, _ := json.Marshal(map[string]string{"path": "@repo/README.md", "old_str": string(oldContent), "new_str": "edited after fix\n"})
+	edit, _ := a.pulseWorkspaceTool(ctx, owner, gitChat.ID, pulseFixtureCall("file_edit", string(replace)))
+	if strings.HasPrefix(edit, "Error:") {
+		t.Fatal(edit)
 	}
 	if diff := req("GET", groute+"/diff?name=README.md", "", ck1, 200).Body.String(); !strings.Contains(diff, "+edited after fix") {
 		t.Fatal(diff)

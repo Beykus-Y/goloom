@@ -623,12 +623,13 @@ test('public GitHub snapshots can be opened without a token or a write allowlist
     if(path==='/api/chats')return json([{id:'demo',title:'Demo'}]);
     if(path==='/api/providers')return json([]);
     if(path==='/api/chats/demo/runs/latest')return json(null);
-    if(path==='/api/chats/demo/messages'||path==='/api/chats/demo/files')return json([]);
+    if(path==='/api/chats/demo/messages')return json([]);
+    if(path==='/api/chats/demo/files')return json([{name:'screenshot.png',size:256}]);
     if(path==='/api/git/settings')return json({enabled:true,public_read:true,allowed_repos:[],has_key:false});
     if(path===git+'/status')return linked?json({repo,branch:'main',expected_head:'b'.repeat(40),preview_id:'a'.repeat(64),can_write:false,changes:[{name:'src/demo.go',status:'modified'}]}):json({error:'not imported'},404);
     if(path===git+'/import'){
       assert.deepEqual(JSON.parse(opt.body),{repo,branch:'main'});linked=true;
-      return json({imported:1,skipped:0},201);
+      return json({available:1,imported:0,skipped:0},201);
     }
     if(path===git+'/push'){pushes++;return json({error:'unexpected push'},500);}
     throw Error('Unexpected public repository fixture request: '+path);
@@ -639,8 +640,11 @@ test('public GitHub snapshots can be opened without a token or a write allowlist
     window.eval(await buildClient());
     (await waitFor(()=>q('#files')&&!q('#files').disabled?q('#files'):null)).click();
     (await waitFor(()=>q('#git-workspace'))).click();
+    const importHint=await waitFor(()=>q('.git-panel form')&&q('.git-panel .muted'));
+    assert.match(importHint.textContent,/загруженные файлы сохраняются и не попадут в коммит/);
     const input=await waitFor(()=>q('input[name=repo]'));input.value=repo;input.form.requestSubmit();
     await waitFor(()=>q('.git-identity strong')?.textContent===repo);
+    await waitFor(()=>q('.git-panel .feedback').textContent.includes('Файлов в корне доступно: 1'));
     assert.equal(linked,true);
     assert.equal(q('.git-push'),null);
     assert.equal(pushes,0);
@@ -653,7 +657,7 @@ test('ordinary member opens installed Skills from Settings, reads sanitized Mark
     if(path==='/api/version')return json(fakeVersion);
     if(path==='/api/me')return json(users[2]);
     if(path==='/api/providers'||path==='/api/chats')return json([]);
-    if(path==='/api/skills')return json([{name:'git-workflow',title:'Работа с Git',description:'Снимок и diff'}]);
+    if(path==='/api/skills')return json([{name:'git-workflow',title:'Работа с Git',description:'Снимок и diff'},{name:'bash-check',kind:'action',requires:'approved_sandbox',title:'Проверить Bash'}]);
     if(path==='/api/skills/git-workflow'){
       detailRequests.push(opt.method);
       return json({name:'git-workflow',body:'# Инструкция\n**Прочти diff**\n\n<img src=x onerror=alert(1)>\n\n![tracking](https://bad.example/x)'});
@@ -667,6 +671,8 @@ test('ordinary member opens installed Skills from Settings, reads sanitized Mark
     const card=await waitFor(()=>b.q('.skill-card'));
     assert.equal(b.q('.skill-title').textContent,'Работа с Git');
     assert.equal(b.q('.skill-summary').textContent,'Снимок и diff');
+    assert.deepEqual(Array.from(b.window.document.querySelectorAll('.skill-kind'),s=>s.textContent),['Инструкция','Действие']);
+    assert.match(b.q('.skill-requirement').textContent,/нужно подтверждение/);
     assert.equal(detailRequests.length,0);
     card.open=true;
     await waitFor(()=>b.q('.skill-guide strong')?.textContent==='Прочти diff');

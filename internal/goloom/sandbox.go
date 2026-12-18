@@ -76,6 +76,22 @@ func validSandboxInput(input sandboxRequest) bool {
 	return (input.Tool == "python_exec" || input.Tool == "bash_exec") && len(strings.TrimSpace(input.Source)) > 0 && len(input.Source) <= 32<<10 && !strings.ContainsRune(input.Source, 0)
 }
 
+func (a *App) isolatedSandboxRoot(owner, chat string) (string, error) {
+	entries, e := a.fileEntries(owner + "/" + chat)
+	if e != nil {
+		return "", e
+	}
+	used := map[string]bool{}
+	for _, entry := range entries {
+		used[entry.Name] = true
+	}
+	root := "repo"
+	for i := 2; used[root]; i++ {
+		root = fmt.Sprintf("repo-%d", i)
+	}
+	return root, nil
+}
+
 func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandboxRequest) (sandboxResult, int, error) {
 	var out sandboxResult
 	if a.sandbox == nil {
@@ -100,20 +116,34 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 		Data []byte `json:"data"`
 	}
 	var files []source
-	rows, e := a.db.Query(ctx, `SELECT w.repo,e.path,e.body FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
+	rows, e := a.db.Query(ctx, `SELECT w.repo,e.path,e.body,w.isolated FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
 	if e != nil {
 		return out, 500, errors.New("Could not load sandbox source selection")
 	}
 	defer rows.Close()
 	used := 0
+	isolatedRoot := ""
 	for rows.Next() {
+		var isolated bool
 		var repo string
 		var f source
-		if e := rows.Scan(&repo, &f.Name, &f.Data); e != nil {
+		if e := rows.Scan(&repo, &f.Name, &f.Data, &isolated); e != nil {
 			return out, 500, errors.New("Could not load sandbox source selection")
 		}
 		if !gitRepoValid(repo) {
 			return out, 422, errors.New("Invalid sandbox source repository")
+		}
+		if isolated {
+			if !sourcePath(f.Name) {
+				return out, 422, errors.New("Invalid sandbox source path")
+			}
+			if isolatedRoot == "" {
+				isolatedRoot, e = a.isolatedSandboxRoot(u.ID, chat)
+				if e != nil {
+					return out, 500, errors.New("Could not inspect sandbox namespace")
+				}
+			}
+			f.Name = isolatedRoot + "/" + f.Name
 		}
 		used += len(f.Data)
 		if len(files) >= gitMaxEntries || used > gitImportBudget || !strings.Contains(f.Name, "/") || !sourcePath(f.Name) || !sourceText(f.Data) {
@@ -215,6 +245,10 @@ type sandboxEvent struct {
 }
 
 func (a *App) sandboxTool(ctx context.Context, s streamEvent, u user, chat string, t toolCall) (string, []fileEntry) {
+	return a.sandboxToolForSkill(ctx, s, u, chat, t, "")
+}
+
+func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, chat string, t toolCall, skill string) (string, []fileEntry) {
 	if a.sandbox == nil || u.sessionID == "" {
 		return "Error: sandbox is unavailable", nil
 	}
@@ -244,7 +278,11 @@ func (a *App) sandboxTool(ctx context.Context, s streamEvent, u user, chat strin
 		raw, _ := json.Marshal(event)
 		return string(raw), event.Files
 	}
-	if e := s.send("sandbox_approval", map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "expires_in_seconds": int(wait.Seconds())}); e != nil {
+	approval := map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "expires_in_seconds": int(wait.Seconds())}
+	if skill != "" {
+		approval["skill"] = skill
+	}
+	if e := s.send("sandbox_approval", approval); e != nil {
 		return "Error: client disconnected", nil
 	}
 	timer := time.NewTimer(wait)

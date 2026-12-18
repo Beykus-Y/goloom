@@ -2,6 +2,7 @@ package goloom
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,6 +23,8 @@ const maxSkillBytes = 12 << 10
 var skillID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
 type skillInfo struct {
+	Kind        string `json:"kind"`
+	Requires    string `json:"requires,omitempty"`
 	Name        string `json:"name"`
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
@@ -105,7 +108,11 @@ func parseSkill(name, data string) (skillDocument, error) {
 	if utf8.RuneCountInString(title) > 120 || utf8.RuneCountInString(description) > 280 || strings.ContainsAny(title, "\r\n\t") {
 		return skillDocument{}, os.ErrInvalid
 	}
-	doc := skillDocument{skillInfo: skillInfo{name, title, description}, Body: body}
+	info := skillInfo{Name: name, Title: title, Description: description, Kind: "guide"}
+	if requirement, ok := actionRequirements[name]; ok {
+		info.Kind, info.Requires = "action", requirement
+	}
+	doc := skillDocument{skillInfo: info, Body: body}
 	if raw, _ := json.Marshal(doc.toolValue()); len(raw) > pulseToolBudget {
 		return skillDocument{}, os.ErrInvalid
 	}
@@ -187,31 +194,105 @@ func (a *App) skillsHTTP(w http.ResponseWriter, r *http.Request, _ user) {
 	reply(w, 200, items)
 }
 
-func skillSpec() toolSpec {
-	return spec("execute_skill", "Read an operator-installed text guide (not executable). Use name=list to discover IDs; then use an ID, e.g. git-workflow or workspace-tools. Skills do not grant tools, permissions or approval.", "name")
+// Installed Markdown can describe an action, but it never supplies its handler,
+// command, permissions, or arguments. Only compiled IDs can dispatch anything.
+var actionRequirements = map[string]string{
+	"workspace-inventory": "workspace", "git-review": "pulse_repo", "bash-check": "approved_sandbox",
 }
-func (a *App) executeSkill(args string) string {
+
+const bashCheckScript = "set -euo pipefail\npwd\ngit --version\ngrep --version | sed -n '1p'\nsed --version | sed -n '1p'"
+
+func skillSpec() toolSpec {
+	s := spec("execute_skill", "Discover guides and runnable actions with name=list. A guide returns its text. A built-in action returns real scoped tool output; mode=read only shows documentation. workspace-inventory lists chat files, git-review inspects a pinned Pulse snapshot (optional path for diff), bash-check proposes a fixed diagnostic requiring sandbox approval. No arbitrary commands or permissions from Markdown.", "name")
+	p := s.Function.Parameters["properties"].(map[string]any)
+	p["mode"] = map[string]any{"type": "string", "enum": []string{"read", "run"}}
+	p["path"] = map[string]any{"type": "string", "description": "Optional changed path for git-review only."}
+	return s
+}
+
+func (a *App) invokeSkill(ctx context.Context, u user, chat, args string, pulse bool, stream *streamEvent) (string, []fileEntry) {
 	var v struct {
 		Name string `json:"name"`
+		Mode string `json:"mode"`
+		Path string `json:"path"`
 	}
-	if !decodeToolArgs(args, &v) || v.Name == "" {
-		return "Error: supply a skill name, or list"
+	if !decodeToolArgs(args, &v) || v.Name == "" || (v.Mode != "" && v.Mode != "run" && v.Mode != "read") || len(v.Path) > 1024 {
+		return "Error: supply a skill name and optional mode read or run", nil
+	}
+	if v.Path != "" && (v.Name != "git-review" || v.Mode == "read") {
+		return "Error: path applies only when running git-review", nil
 	}
 	if v.Name == "list" {
+		if v.Mode == "run" {
+			return "Error: list is a catalog, not an action", nil
+		}
 		items, err := a.skillList()
 		if err != nil {
-			return "Error: skill catalog unavailable"
+			return "Error: skill catalog unavailable", nil
 		}
 		names := make([]string, 0, len(items))
-		for _, item := range items {
-			names = append(names, item.Name)
+		actions := map[string]any{}
+		for _, i := range items {
+			names = append(names, i.Name)
+			if i.Kind == "action" {
+				available := i.Requires == "workspace" || (i.Requires == "pulse_repo" && pulse) || (i.Requires == "approved_sandbox" && a.sandbox != nil && u.sessionID != "" && a.checkSandbox(ctx).Ready)
+				actions[i.Name] = map[string]any{"requires": i.Requires, "supported_in_chat": available}
+			}
 		}
-		return toolJSON(map[string]any{"skills": names})
+		out := map[string]any{"skills": names}
+		if len(actions) > 0 {
+			out["actions"] = actions
+		}
+		return toolJSON(out), nil
 	}
 	doc, err := a.skillDoc(v.Name)
 	if err != nil {
-		return "Error: unknown or unavailable skill"
+		return "Error: unknown or unavailable skill", nil
 	}
-	// Preserve the legacy template field. This is data, never a system prompt or executable.
-	return toolJSON(doc.toolValue())
+	if v.Mode == "read" || doc.Kind == "guide" {
+		if v.Mode == "run" {
+			return "Error: this is a guide, not an action; use mode=read then the tools available in this chat", nil
+		}
+		return toolJSON(doc.toolValue()), nil
+	}
+	if !idValid(u.ID) || !idValid(chat) {
+		return "Error: invalid workspace", nil
+	}
+	switch v.Name {
+	case "workspace-inventory":
+		unlock := a.lockWorkspace(chat)
+		defer unlock()
+		files, e := a.fileEntries(u.ID + "/" + chat)
+		if e != nil {
+			return "Error: workspace unavailable", nil
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+		var total int64
+		for _, f := range files {
+			total += f.Size
+		}
+		return toolJSON(map[string]any{"cwd": "/workspace", "files": files, "count": len(files), "total_bytes": total}), nil
+	case "git-review":
+		if !pulse {
+			return "Error: git-review requires a Pulse chat with a pinned repository", nil
+		}
+		input := map[string]string{"action": "status"}
+		if v.Path != "" {
+			input = map[string]string{"action": "diff", "path": v.Path}
+		}
+		raw, _ := json.Marshal(input)
+		return a.gitInspect(ctx, u, chat, string(raw)), nil
+	case "bash-check":
+		if a.sandbox == nil || u.sessionID == "" || stream == nil {
+			return "Error: bash-check requires an enabled sandbox and an interactive approval in this chat; no code ran", nil
+		}
+		if status := a.checkSandbox(ctx); !status.Ready {
+			return "Error: " + status.Detail, nil
+		}
+		raw, _ := json.Marshal(map[string]string{"source": bashCheckScript})
+		var call toolCall
+		call.Function.Name, call.Function.Args = "bash_exec", string(raw)
+		return a.sandboxToolForSkill(ctx, *stream, u, chat, call, v.Name)
+	}
+	return "Error: unknown built-in action", nil
 }

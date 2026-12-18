@@ -37,12 +37,23 @@ func serve() error {
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0002 != 0 {
 		return errors.New("broker socket directory must not be world-writable")
 	}
-	setup, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	runner, err := sandbox.NewDocker(setup, os.Getenv("GOLOOM_ROOTLESS_DOCKER_SOCKET"), os.Getenv("GOLOOM_SANDBOX_IMAGE_ID"))
-	cancel()
+	lock, err := reserveSocket(socket)
 	if err != nil {
 		return err
 	}
+	defer lock.Close()
+	setup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	runner, err := sandbox.NewDocker(setup, os.Getenv("GOLOOM_ROOTLESS_DOCKER_SOCKET"), os.Getenv("GOLOOM_SANDBOX_IMAGE_ID"))
+	if err != nil {
+		return err
+	}
+	// Never advertise a stale tag/missing image, incompatible worker or unusable
+	// rootless runtime. Only a fixed synthetic script runs; no chat files or tokens.
+	if err := sandbox.SmokeBash(setup, runner); err != nil {
+		return err
+	}
+	cancel()
 	broker, err := sandbox.New(os.Getenv("GOLOOM_WORKSPACES_DIR"), token, runner)
 	if err != nil {
 		return err

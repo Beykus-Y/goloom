@@ -50,6 +50,14 @@ const serve=async()=>{
   const after=await call('after','file_read',range);
   assert.equal(after.untrusted_file_data,'verified');
   app.scheduler.deliverWork({taskId:job.taskId,text:'verified edit'},direct);
+  const skillsWorker={openaiSession:'simulated-skills',windowId:'skills'};
+  const inv=await app.scheduler.waitForWork({...spec,agentName:'pr_warm_skills'},skillsWorker);
+  assert.equal(inv.action,'execute');
+  assert.equal(inv.messages.at(-1).content,'Inventory of chat files');
+  const r=await app.scheduler.invokeClientTool({taskId:inv.taskId,requestId:'inventory',name:'execute_skill',args:{name:'workspace-inventory'}},skillsWorker);
+  assert.equal(r.state,'completed');
+  assert.deepEqual(JSON.parse(r.result),{cwd:'/workspace',count:1,total_bytes:9,files:[{name:'check.txt',size:9}]});
+  app.scheduler.deliverWork({taskId:inv.taskId,text:'verified inventory'},skillsWorker);
 };
 try {
   const working=serve();
@@ -60,9 +68,9 @@ try {
   const result=once(child,'exit').then(([code])=>assert.equal(code,0));
   await Promise.all([working,result]);
   const counts=app.telemetry.snapshot().summaryByMode;
-  assert.equal(counts.warm_pool.completed,2);
+  assert.equal(counts.warm_pool.completed,3);
   assert.equal(counts.hot_session.completed,1);
-  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → literal search → apply_diff → read through GoLoom.');
+  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → literal search → apply_diff → read and actual skill output from the workspace through GoLoom.');
 } finally {
   app.scheduler.close();
   server.close();

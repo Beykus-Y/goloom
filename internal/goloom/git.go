@@ -44,7 +44,9 @@ type gitProfile struct {
 }
 type gitState struct {
 	Repo, Branch, Head string
+	ChatID             string
 	Manifest           map[string]string
+	Isolated           bool
 }
 type gitChange struct {
 	Name     string `json:"name"`
@@ -323,80 +325,41 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 	if e != nil {
 		return nil, 502, e
 	}
-	// An empty SHA marks every skipped path; a later push may not replace one.
+	// New snapshots always use their own virtual namespace. Store only object
+	// identities here; content is fetched by immutable Git blob ID on first
+	// access. No files belonging to the chat are read, renamed or overwritten.
 	manifest := map[string]string{}
-	data := map[string][]byte{}
-	total := 0
+	selectable := 0
+	hasDir := false
 	for _, f := range entries {
-		if !fileName(f.Path) {
+		if !sourcePath(f.Path) || strings.Contains(f.Path, "/") {
 			continue
 		}
-		manifest[f.Path] = ""
-		if !sourceVisible(f.Path) || f.Type != "blob" || f.Mode != "100644" || !gitSHA.MatchString(f.SHA) || f.Size < 0 || f.Size > gitBlobLimit || total+f.Size > gitImportBudget || len(data) >= gitMaxEntries {
-			continue
+		manifest[f.Path] = "" // directory, protected or unsupported
+		if sourceFolder(f) {
+			hasDir = true
 		}
-		raw, e := a.gitBlob(ctx, repo, f.SHA)
-		if e != nil {
-			return nil, 502, e
-		}
-		if len(raw) != f.Size || total+len(raw) > gitImportBudget {
-			return nil, 502, errors.New("GitHub blob size differs from the tree")
-		}
-		data[f.Path] = raw
-		manifest[f.Path] = f.SHA
-		total += len(raw)
-	}
-	if len(data) == 0 {
-		hasDir := false
-		for _, entry := range entries {
-			if sourceFolder(entry) && sourcePath(entry.Path) && !strings.Contains(entry.Path, "/") {
-				hasDir = true
-				break
-			}
-		}
-		if !hasDir {
-			return nil, 422, errors.New("No eligible regular files or directories found")
+		if sourceBlob(f) && codingPath(f.Path) {
+			manifest[f.Path] = f.SHA
+			selectable++
 		}
 	}
-	dir := u.ID + "/" + c
-	unlock := a.lockWorkspace(c)
-	defer unlock()
-	list, e := a.fileEntries(dir)
-	if e != nil {
-		return nil, 500, errors.New("Could not inspect workspace")
-	}
-	if len(list) > 0 {
-		return nil, 409, errors.New("Use an empty chat workspace for GitHub import")
-	}
-	written := []string{}
-	keep := false
-	defer func() {
-		if !keep {
-			for _, n := range written {
-				_ = a.workspace.Remove(dir + "/" + n)
-			}
-		}
-	}()
-	for n, b := range data {
-		if _, e = a.writeWorkspace(dir, n, bytes.NewReader(b), false); e != nil {
-			return nil, 500, errors.New("Could not import workspace file")
-		}
-		written = append(written, n)
+	if selectable == 0 && !hasDir {
+		return nil, 422, errors.New("No eligible regular files or directories found")
 	}
 	payload, e := json.Marshal(manifest)
 	if e != nil {
 		return nil, 500, errors.New("Could not encode Git snapshot")
 	}
-	if _, e = a.db.Exec(ctx, `INSERT INTO git_workspaces(chat_id,user_id,repo,branch,head,manifest) VALUES($1,$2,$3,$4,$5,$6)`, c, u.ID, repo, branch, head, payload); e != nil {
+	if _, e = a.db.Exec(ctx, `INSERT INTO git_workspaces(chat_id,user_id,repo,branch,head,manifest,isolated) VALUES($1,$2,$3,$4,$5,$6,$7)`, c, u.ID, repo, branch, head, payload, true); e != nil {
 		return nil, 500, errors.New("Could not save Git snapshot")
 	}
-	keep = true
-	return map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": len(written), "skipped": len(entries) - len(written), "sha": head, "kind": "snapshot", "can_write": a.cfg.gitRepos[repo]}, 201, nil
+	return map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": 0, "available": selectable, "skipped": len(entries) - selectable, "isolated": true, "sha": head, "kind": "snapshot", "can_write": a.cfg.gitRepos[repo]}, 201, nil
 }
 func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
-	var s gitState
+	s := gitState{ChatID: c}
 	var raw []byte
-	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw)
+	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest,isolated FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw, &s.Isolated)
 	if e != nil {
 		return s, e
 	}
@@ -408,15 +371,24 @@ func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitStatus, error) {
 	out := gitStatus{CanWrite: a.cfg.gitRepos[s.Repo], Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
 	dir := owner + "/" + c
-	entries, e := a.fileEntries(dir)
-	if e != nil {
-		return out, e
+	var entries []fileEntry
+	if !s.Isolated {
+		var err error
+		entries, err = a.fileEntries(dir)
+		if err != nil {
+			return out, err
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00", owner, c, s.Repo, s.Branch, s.Head)
 	total := 0
 	for _, f := range entries {
+		// Legacy flat snapshots predate attachment/source separation. Untracked
+		// chat files have no provenance: never propose them for publication.
+		if _, tracked := s.Manifest[f.Name]; !tracked {
+			continue
+		}
 		if !sourceVisible(f.Name) {
 			out.Changes = append(out.Changes, gitChange{Name: f.Name, Status: "protected"})
 			continue
@@ -465,7 +437,7 @@ func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitS
 		if e := rows.Scan(&name, &oid, &raw); e != nil {
 			return out, e
 		}
-		if !sourcePath(name) || !strings.Contains(name, "/") || !gitSHA.MatchString(oid) || !sourceText(raw) {
+		if !sourcePath(name) || (!s.Isolated && !strings.Contains(name, "/")) || (!gitSHA.MatchString(oid) && !(s.Isolated && oid == "")) || !sourceText(raw) {
 			return out, errors.New("invalid nested source edit")
 		}
 		if blobID(raw) == oid {
@@ -477,7 +449,11 @@ func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitS
 		}
 		fmt.Fprintf(h, "%s\x00%d\x00", name, len(raw))
 		h.Write(raw)
-		out.Changes = append(out.Changes, gitChange{Name: name, Status: "modified", data: raw, original: oid})
+		status := "modified"
+		if oid == "" {
+			status = "new"
+		}
+		out.Changes = append(out.Changes, gitChange{Name: name, Status: status, data: raw, original: oid})
 	}
 	if e = rows.Err(); e != nil {
 		return out, e

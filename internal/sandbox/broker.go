@@ -264,13 +264,19 @@ func publish(root *os.Root, prior, result []File) error {
 	return nil
 }
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" || r.URL.Path != "/run" {
+	probe := r.Method == http.MethodGet && r.URL.Path == "/ready"
+	if !probe && (r.Method != "POST" || r.URL.Path != "/run") {
 		http.NotFound(w, r)
 		return
 	}
 	got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
 	if subtle.ConstantTimeCompare(got[:], b.token[:]) != 1 {
 		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	if probe {
+		w.Header().Set("X-GoLoom-Sandbox", "offline-v1")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 6<<20))

@@ -70,6 +70,9 @@ func (a *App) codingManifest(ctx context.Context, u user, chat string) (map[stri
 	if e != nil {
 		return nil, errors.New("cannot check snapshot permissions")
 	}
+	if s.Isolated {
+		return nil, nil
+	} // Top-level files are attachments, not Git paths.
 	return s.Manifest, nil
 }
 func (a *App) codingCheckTop(ctx context.Context, u user, chat, name string) error {
@@ -99,7 +102,11 @@ func (a *App) codingTopText(dir, name string) ([]byte, error) {
 }
 func (a *App) pulseApplyDiff(ctx context.Context, u user, chat, args string) (string, []fileEntry) {
 	var in struct{ Path, Patch string }
-	if !decodeToolArgs(args, &in) || !codingPath(in.Path) || len(in.Patch) > 32<<10 || !utf8.ValidString(in.Patch) {
+	if !decodeToolArgs(args, &in) {
+		return "Error: invalid patch path or size", nil
+	}
+	name, scoped := splitRepoToolPath(in.Path)
+	if !codingPath(name) || len(in.Patch) > 32<<10 || !utf8.ValidString(in.Patch) {
 		return "Error: invalid patch path or size", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -111,9 +118,9 @@ func (a *App) pulseApplyDiff(ctx context.Context, u user, chat, args string) (st
 	var oid string
 	var s gitState
 	var e error
-	nested := strings.Contains(in.Path, "/")
+	nested := scoped || strings.Contains(in.Path, "/")
 	if nested {
-		raw, oid, s, e = a.readSource(ctx, u, chat, in.Path)
+		raw, oid, s, e = a.readSource(ctx, u, chat, name)
 	} else {
 		if err := a.codingCheckTop(ctx, u, chat, in.Path); err != nil {
 			return "Error: " + err.Error(), nil
@@ -123,12 +130,12 @@ func (a *App) pulseApplyDiff(ctx context.Context, u user, chat, args string) (st
 	if e != nil {
 		return "Error: " + e.Error(), nil
 	}
-	data, e := exactUnifiedPatch(in.Path, raw, in.Patch)
+	data, e := exactUnifiedPatch(name, raw, in.Patch)
 	if e != nil {
 		return "Error: " + e.Error(), nil
 	}
 	if nested {
-		entry, err := a.saveSourceEdit(ctx, u, chat, in.Path, raw, oid, s, data)
+		entry, err := a.saveSourceEdit(ctx, u, chat, name, raw, oid, s, data)
 		if err != nil {
 			return "Error: " + err.Error(), nil
 		}

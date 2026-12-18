@@ -16,6 +16,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Virtual namespace: an @ prefix is invalid in sourcePath, so a real upstream
+// folder cannot capture an explicitly scoped request. Never pass it to the OS.
+const repoScope = "@repo/"
+
+func splitRepoToolPath(s string) (string, bool) { return strings.CutPrefix(s, repoScope) }
+
 const sourcePageSize = 24
 const sourceDepth = 8
 
@@ -113,8 +119,9 @@ func (a *App) browseSource(ctx context.Context, u user, s gitState, folder strin
 		return nil, e
 	}
 	type entry struct {
-		Name string `json:"name"`
-		Kind string `json:"kind"`
+		Name     string `json:"name"`
+		Kind     string `json:"kind"`
+		ToolPath string `json:"tool_path,omitempty"`
 	}
 	out := []entry{}
 	for _, v := range tree {
@@ -125,19 +132,52 @@ func (a *App) browseSource(ctx context.Context, u user, s gitState, folder strin
 		if strings.Contains(v.Path, "/") || !sourcePath(n) {
 			continue
 		}
+		filePath := ""
+		if s.Isolated {
+			filePath = repoScope + n
+		}
 		switch {
 		case sourceFolder(v):
-			out = append(out, entry{v.Path, "directory"})
+			out = append(out, entry{v.Path, "directory", ""})
 		case sourceBlob(v):
 			if folder != "" || s.Manifest[n] != "" {
-				out = append(out, entry{v.Path, "file"})
+				out = append(out, entry{v.Path, "file", filePath})
 			}
+		}
+	}
+	// Include locally staged new files; a fresh GitHub tree alone cannot list
+	// them until a reviewed commit. Each chat can select at most gitMaxEntries.
+	if s.Isolated {
+		rows, err := a.db.Query(ctx, `SELECT e.path FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 AND w.head=$3 AND e.base_blob='' LIMIT $4`, u.ID, s.ChatID, s.Head, gitMaxEntries)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			parent, base := path.Split(name)
+			parent = strings.TrimSuffix(parent, "/")
+			if parent == folder && codingPath(name) && sourcePath(name) {
+				out = append(out, entry{base, "file", repoScope + name})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	start := min(offset, len(out))
 	end := min(start+sourcePageSize, len(out))
 	result := map[string]any{"kind": "snapshot", "can_write": a.cfg.gitRepos[s.Repo], "repo": s.Repo, "ref": s.Branch, "sha": s.Head, "directory": folder, "entries": out[start:end]}
+	if s.Isolated {
+		result["file_path_prefix"] = repoScope
+		if root, err := a.isolatedSandboxRoot(u.ID, s.ChatID); err == nil {
+			result["sandbox_directory"] = "/workspace/" + root
+		}
+	}
 	if end < len(out) {
 		result["next_offset"] = end
 	}
@@ -148,18 +188,22 @@ func (a *App) browseSource(ctx context.Context, u user, s gitState, folder strin
 // review these edits before commit; they do not touch the live branch.
 func (a *App) readSource(ctx context.Context, u user, chat, name string) ([]byte, string, gitState, error) {
 	var s gitState
-	if a.db == nil || !sourcePath(name) || !strings.Contains(name, "/") {
+	if a.db == nil || !sourcePath(name) {
 		return nil, "", s, errors.New("invalid source path")
 	}
 	s, e := a.gitBase(ctx, u, chat)
 	if e != nil {
 		return nil, "", s, errors.New("open a public repository in this chat first")
 	}
+	top := !strings.Contains(name, "/")
+	if top && !s.Isolated {
+		return nil, "", s, errors.New("no regular source file at that path in the pinned snapshot")
+	}
 	var raw []byte
 	var oid string
 	e = a.db.QueryRow(ctx, `SELECT body,base_blob FROM git_source_edits WHERE chat_id=$1 AND path=$2`, chat, name).Scan(&raw, &oid)
 	if e == nil {
-		if !sourceText(raw) || !gitSHA.MatchString(oid) {
+		if !sourceText(raw) || (!gitSHA.MatchString(oid) && !(s.Isolated && oid == "")) {
 			return nil, "", s, errors.New("invalid snapshot edit")
 		}
 		return raw, oid, s, nil
@@ -167,12 +211,19 @@ func (a *App) readSource(ctx context.Context, u user, chat, name string) ([]byte
 	if !errors.Is(e, pgx.ErrNoRows) {
 		return nil, "", s, errors.New("could not load snapshot edit")
 	}
-	tree, e := a.sourceTree(ctx, s, path.Dir(name))
+	folder := path.Dir(name)
+	if top {
+		if !gitSHA.MatchString(s.Manifest[name]) {
+			return nil, "", s, errors.New("path is absent or protected in pinned source")
+		}
+		folder = ""
+	}
+	tree, e := a.sourceTree(ctx, s, folder)
 	if e != nil {
 		return nil, "", s, e
 	}
 	for _, v := range tree {
-		if v.Path == path.Base(name) && sourceBlob(v) {
+		if v.Path == path.Base(name) && sourceBlob(v) && (!top || v.SHA == s.Manifest[name]) {
 			raw, e := a.gitBlob(ctx, s.Repo, v.SHA)
 			if e != nil {
 				return nil, "", s, e
@@ -211,10 +262,62 @@ func (a *App) readSource(ctx context.Context, u user, chat, name string) ([]byte
 	}
 	return nil, "", s, errors.New("no regular source file at that path in the pinned snapshot")
 }
+
+// Only an explicitly named Git path can stage a new file in an isolated
+// snapshot. Recheck the exact head and use INSERT, not an upsert: a stale
+// create or a second call cannot replace an existing edit or an attachment.
+func (a *App) createIsolatedSource(ctx context.Context, u user, chat, name string, data []byte) (fileEntry, error) {
+	var out fileEntry
+	if a.db == nil || !sourcePath(name) || !codingPath(name) || !nestedEditReviewable(data) {
+		return out, errors.New("invalid or unreviewable new source file")
+	}
+	s, e := a.gitBase(ctx, u, chat)
+	if e != nil || !s.Isolated {
+		return out, errors.New("new source files require an explicitly scoped path in an isolated snapshot")
+	}
+	folder := path.Dir(name)
+	if folder == "." {
+		folder = ""
+	}
+	entries, e := a.sourceTree(ctx, s, folder)
+	if e != nil {
+		return out, e
+	}
+	for _, v := range entries {
+		if v.Path == path.Base(name) {
+			return out, errors.New("file or protected path already exists in pinned source")
+		}
+	}
+	tx, e := a.db.Begin(ctx)
+	if e != nil {
+		return out, e
+	}
+	defer tx.Rollback(ctx)
+	var head string
+	if e = tx.QueryRow(ctx, `SELECT head FROM git_workspaces WHERE user_id=$1 AND chat_id=$2 FOR UPDATE`, u.ID, chat).Scan(&head); e != nil || head != s.Head {
+		return out, errors.New("snapshot changed; reread before creating")
+	}
+	var count, total int
+	if e = tx.QueryRow(ctx, `SELECT count(*),coalesce(sum(octet_length(body)),0) FROM git_source_edits WHERE chat_id=$1`, chat).Scan(&count, &total); e != nil {
+		return out, e
+	}
+	if count >= gitMaxEntries || total+len(data) > gitImportBudget {
+		return out, errors.New("source edit budget exceeded")
+	}
+	tag, e := tx.Exec(ctx, `INSERT INTO git_source_edits(chat_id,path,base_blob,body) VALUES($1,$2,'',$3) ON CONFLICT DO NOTHING`, chat, name, data)
+	if e != nil || tag.RowsAffected() != 1 {
+		return out, errors.New("source already exists or could not be created")
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return out, e
+	}
+	return fileEntry{Name: name, Size: int64(len(data))}, nil
+}
+
 func (a *App) editSource(ctx context.Context, u user, chat, name, old, replacement string) (fileEntry, error) {
 	var out fileEntry
 	if old == "" {
-		return out, errors.New("nested edits require an existing file and one exact nonempty match")
+		return a.createIsolatedSource(ctx, u, chat, name, []byte(replacement))
 	}
 	raw, oid, s, e := a.readSource(ctx, u, chat, name)
 	if e != nil {
