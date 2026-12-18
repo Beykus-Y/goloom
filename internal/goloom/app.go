@@ -25,6 +25,7 @@ type Config struct {
 	Origin                      string
 	internalPulse               bool
 	pulseSlots                  int
+	toolCallLimit               int // zero means no turn-wide call-count cap
 	insecure                    bool
 	registration                bool
 	encKey, sessionKey          []byte
@@ -45,6 +46,13 @@ func LoadConfig() (Config, error) {
 			return c, errors.New("GOLOOM_MAX_ACTIVE_RUNS must be 1..6")
 		}
 		c.pulseSlots = n
+	}
+	if v := os.Getenv("GOLOOM_TOOL_CALL_LIMIT"); v != "" {
+		n, e := strconv.Atoi(v)
+		if e != nil || n < 0 || n > 512 {
+			return c, errors.New("GOLOOM_TOOL_CALL_LIMIT must be 0..512")
+		}
+		c.toolCallLimit = n
 	}
 	c.ownerEmail = strings.ToLower(strings.TrimSpace(os.Getenv("GOLOOM_OWNER_EMAIL")))
 	if c.ownerEmail != "" {

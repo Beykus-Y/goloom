@@ -453,7 +453,27 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 		}
 	}
 	totalCalls := 0
-	for step := 0; step < 5; step++ {
+	deadline, timed := ctx.Deadline()
+	var finishReserve time.Duration
+	if timed {
+		finishReserve = min(12*time.Second, time.Until(deadline)/10)
+	}
+	var finalizing string
+	checkpoint := func() (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		line := fmt.Sprintf("GoLoom: %s. Обработано вызовов инструментов: %d. Уже внесённые изменения не отменены. Чтобы продолжить, отправьте следующее сообщение.", finalizing, totalCalls)
+		if output.Len() > 0 {
+			line = "\n\n" + line
+		}
+		if err := s.send("delta", map[string]string{"content": line}); err != nil {
+			return "", err
+		}
+		output.WriteString(line)
+		return output.String(), nil
+	}
+	for {
 		url, key, model, kind, e := authorize(ctx)
 		if e != nil {
 			return "", e
@@ -462,6 +482,9 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 		if kind == pulseKind {
 			currentSpecs = sandboxState.filterTools(a.pulseWorkspaceSpecs())
 		}
+		if finalizing != "" {
+			currentSpecs = nil
+		}
 		emit := func(delta string) error {
 			if len(delta)+output.Len() > 64<<10 {
 				return errors.New("Response too long")
@@ -469,25 +492,67 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 			output.WriteString(delta)
 			return s.send("delta", map[string]string{"content": delta})
 		}
+		requestCtx := ctx
+		cancel := func() {}
+		if finalizing != "" {
+			window := 6 * time.Second
+			if timed {
+				window = min(window, time.Until(deadline)/2)
+			}
+			requestCtx, cancel = context.WithTimeout(ctx, window)
+		}
 		var m completionMessage
 		if syncState != nil && kind == pulseKind {
-			m, e = syncState.complete(ctx, a, url, key, model, history, currentSpecs, emit)
+			m, e = syncState.complete(requestCtx, a, url, key, model, history, currentSpecs, emit)
 		} else {
-			m, e = a.complete(ctx, url, key, model, kind, history, currentSpecs, options.session, emit)
+			m, e = a.complete(requestCtx, url, key, model, kind, history, currentSpecs, options.session, emit)
 		}
+		cancel()
 		if e != nil {
+			if finalizing != "" {
+				return checkpoint()
+			}
 			return "", e
 		}
 		if len(m.Calls) == 0 {
+			if finalizing != "" {
+				return checkpoint()
+			}
 			if output.Len() == 0 {
 				return "", errors.New("Provider returned an empty reply")
 			}
 			return output.String(), nil
 		}
-		if step == 4 || len(m.Calls)+totalCalls > 8 {
-			return "", errors.New("Tool-call limit reached")
+		if finalizing != "" {
+			return checkpoint()
+		}
+		if syncState != nil && kind == pulseKind {
+			// Earlier batches already live in the Relay worker. Retain only the
+			// current batch and its receipts locally rather than a growing transcript.
+			history = nil
+		} else if b, err := json.Marshal(history); err != nil || len(b) > 2<<20 {
+			finalizing = "достигнут предел размера рабочего контекста"
+		}
+		if limit := a.cfg.toolCallLimit; limit > 0 && len(m.Calls)+totalCalls > limit {
+			finalizing = "достигнут настроенный администратором лимит инструментов"
+		}
+		if finalizing == "" && timed && finishReserve > 0 && time.Until(deadline) < finishReserve {
+			finalizing = "истекает время задачи"
 		}
 		history = append(history, m)
+		if finalizing != "" {
+			if syncState != nil {
+				// The checkpoint includes local text which did not come from Relay.
+				// Do not mark that mirrored history as acknowledged by the worker.
+				syncState.localFinish = true
+			}
+			// Receipt every pending call (without performing any of them).
+			// Otherwise a Pulse worker can remain stuck waiting for its tool.
+			for _, t := range m.Calls {
+				history = append(history, completionMessage{Role: "tool", ToolCallID: t.ID, Content: "Not executed: this run is ending. Do not call tools again. Summarize completed work, any unfinished steps, and the next safe action."})
+			}
+			continue
+		}
 		totalCalls += len(m.Calls)
 		imageReceipts := 0
 		for i := 0; i < len(m.Calls); {
@@ -582,7 +647,6 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 			}
 		}
 	}
-	return "", errors.New("Tool-call limit reached")
 }
 func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, messages []completionMessage, specs []toolSpec, session string, delta func(string) error) (completionMessage, error) {
 	m := completionMessage{Role: "assistant"}

@@ -51,7 +51,8 @@ type pulseTurn struct {
 	chat, session, priorHash, priorToken, promptHash, excerpt string
 	cursor, seq                                               int64
 	initial                                                   []completionMessage
-	advanced                                                  int
+	started                                                   bool
+	localFinish                                               bool
 	media                                                     []mediaPart
 }
 
@@ -154,9 +155,9 @@ func (t *pulseTurn) complete(ctx context.Context, a *App, url, key, model string
 	var empty completionMessage
 	// Tool receipts are a continuation of an already claimed task. Sending just
 	// receipts avoids duplicating the current prompt or its media on every step.
-	if t.advanced > 0 {
+	if t.started {
 		var receipts []completionMessage
-		for _, m := range history[t.advanced:] {
+		for _, m := range history {
 			if m.Role == "tool" {
 				receipts = append(receipts, m)
 			}
@@ -168,8 +169,7 @@ func (t *pulseTurn) complete(ctx context.Context, a *App, url, key, model string
 			ctx = context.WithValue(ctx, pulseContextKey{}, &pulseWire{receiptOnly: true})
 		}
 		result, err := a.complete(ctx, url, key, model, pulseKind, receipts, nil, t.session, emit)
-		t.advanced = len(history)
-		if err == nil && len(result.Calls) == 0 {
+		if err == nil && len(result.Calls) == 0 && !t.localFinish {
 			err = t.ack(ctx, a)
 		}
 		return result, err
@@ -225,7 +225,7 @@ func (t *pulseTurn) complete(ctx context.Context, a *App, url, key, model string
 		if err != nil {
 			return empty, err
 		}
-		t.advanced = len(history)
+		t.started = true
 		t.priorHash = hash
 		t.priorToken = ""
 		if w.capable {

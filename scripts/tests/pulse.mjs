@@ -49,6 +49,13 @@ const serve=async()=>{
   assert.equal(edit.name,'check.txt');
   const after=await call('after','file_read',range);
   assert.equal(after.untrusted_file_data,'verified');
+  // The actual Relay obtains twelve receipts within the same request; the
+  // former four-round/eight-call harness used to strand this task.
+  for(let i=0;i<8;i++){
+    const check=await call('workspace-check-'+i,'workspace_info',{});
+    assert.equal(check.cwd,'/workspace');
+    assert.equal(check.files[0].name,'check.txt');
+  }
   app.scheduler.deliverWork({taskId:job.taskId,text:'verified edit'},direct);
   const skillsWorker={openaiSession:'simulated-skills',windowId:'skills'};
   const inv=await app.scheduler.waitForWork({...spec,agentName:'pr_warm_skills'},skillsWorker);
