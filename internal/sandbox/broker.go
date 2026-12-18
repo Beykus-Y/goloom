@@ -148,7 +148,8 @@ func validSourceSelection(top, sources []File) bool {
 		roots[f.Name] = true
 	}
 	for _, f := range sources {
-		if len(f.Name) > 360 || len(f.Data) > 256<<10 || !utf8.Valid(f.Data) || bytes.IndexByte(f.Data, 0) >= 0 {
+		artifact := strings.HasPrefix(f.Name, "goloom-deps/") && strings.Count(f.Name, "/") == 1
+		if len(f.Name) > 360 || (artifact && len(f.Data) > 1<<20) || (!artifact && (len(f.Data) > 256<<10 || !utf8.Valid(f.Data) || bytes.IndexByte(f.Data, 0) >= 0)) {
 			return false
 		}
 		parts := strings.Split(f.Name, "/")

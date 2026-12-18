@@ -92,7 +92,7 @@ func (a *App) isolatedSandboxRoot(owner, chat string) (string, error) {
 	return root, nil
 }
 
-func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandboxRequest) (sandboxResult, int, error) {
+func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandboxRequest, expectedRevision ...int64) (sandboxResult, int, error) {
 	var out sandboxResult
 	if a.sandbox == nil {
 		return out, 503, errors.New("Sandbox is not configured")
@@ -111,11 +111,14 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	}
 	// Source view is explicitly selected by file_read/file_edit and copied by value into
 	// tmpfs. The broker never receives repo credentials, host paths or a host mount.
-	type source struct {
-		Name string `json:"name"`
-		Data []byte `json:"data"`
+	p, e := a.sandboxPolicy(ctx, u, chat)
+	if e != nil {
+		return out, 500, errors.New("Could not verify sandbox preferences")
 	}
-	var files []source
+	if len(expectedRevision) > 0 && p.Revision != expectedRevision[0] {
+		return out, 409, errors.New("Sandbox preferences changed; submit the command again")
+	}
+	var files []sandboxSource
 	rows, e := a.db.Query(ctx, `SELECT w.repo,e.path,e.body,w.isolated FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
 	if e != nil {
 		return out, 500, errors.New("Could not load sandbox source selection")
@@ -126,7 +129,7 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	for rows.Next() {
 		var isolated bool
 		var repo string
-		var f source
+		var f sandboxSource
 		if e := rows.Scan(&repo, &f.Name, &f.Data, &isolated); e != nil {
 			return out, 500, errors.New("Could not load sandbox source selection")
 		}
@@ -155,10 +158,47 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 		return out, 500, errors.New("Could not load sandbox source selection")
 	}
 	rows.Close()
+	if !a.pinsMatch(p) {
+		return out, 409, errors.New("Catalog changed; reselect the dependencies in sandbox settings before running")
+	}
+	deps, e := a.sandboxDependencies(ctx, p.sandboxPreferences)
+	if e != nil {
+		return out, 422, e
+	}
+	if len(deps) > 0 {
+		// Reject namespace collision instead of shadowing or replacing any file.
+		entries, e := a.fileEntries(u.ID + "/" + chat)
+		if e != nil {
+			return out, 500, errors.New("Could not inspect dependency namespace")
+		}
+		for _, f := range entries {
+			if f.Name == artifactDir {
+				return out, 409, errors.New("Dependency directory conflicts with a workspace attachment")
+			}
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f.Name, artifactDir+"/") {
+				return out, 409, errors.New("Dependency directory conflicts with selected sources")
+			}
+		}
+		for _, f := range deps {
+			used += len(f.Data)
+		}
+		if len(files)+len(deps) > gitMaxEntries || used > gitImportBudget {
+			return out, 422, errors.New("Combined repository and dependency inputs exceed the sandbox budget")
+		}
+		files = append(files, deps...)
+	}
+	// Recheck identity and exact policy after a potentially slow fetch. An
+	// interactive decision or previous opt-in must not authorize a changed job.
+	var current bool
+	if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN chats c ON c.user_id=u.id WHERE u.id=$1 AND c.id=$2 AND s.id=$3 AND s.expires_at>clock_timestamp() AND s.generation=u.session_generation AND NOT u.blocked AND c.sandbox_pref_revision=$4)`, u.ID, chat, u.sessionID, p.Revision).Scan(&current); err != nil || !current {
+		return out, 409, errors.New("Sandbox session or preferences changed; submit the command again")
+	}
 	payload, _ := json.Marshal(struct {
-		UserID  string   `json:"user_id"`
-		ChatID  string   `json:"chat_id"`
-		Sources []source `json:"sources,omitempty"`
+		UserID  string          `json:"user_id"`
+		ChatID  string          `json:"chat_id"`
+		Sources []sandboxSource `json:"sources,omitempty"`
 		sandboxRequest
 	}{u.ID, chat, files, input})
 	request, e := http.NewRequestWithContext(ctx, "POST", "http://sandbox/run", bytes.NewReader(payload))
@@ -267,9 +307,6 @@ func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, ch
 	}
 	const wait = 30 * time.Second
 	key := id()
-	pending := &pendingSandbox{chat: chat, user: u.ID, session: u.sessionID, expires: time.Now().Add(wait), reply: make(chan bool, 1)}
-	a.sandboxApprovals.Store(key, pending)
-	defer a.sandboxApprovals.Delete(key)
 	event := sandboxEvent{ID: key, Tool: input.Tool, State: "denied", Files: []fileEntry{}}
 	sendResult := func() (string, []fileEntry) {
 		if e := s.send("sandbox_result", event); e != nil {
@@ -278,41 +315,61 @@ func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, ch
 		raw, _ := json.Marshal(event)
 		return string(raw), event.Files
 	}
-	approval := map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "expires_in_seconds": int(wait.Seconds())}
+	p, err := a.sandboxPolicy(ctx, u, chat)
+	if err != nil {
+		return "Error: cannot verify chat sandbox policy", nil
+	}
+	if !a.pinsMatch(p) {
+		return "Error: sandbox dependency catalog changed; ask the user to reselect dependencies", nil
+	}
+	if err = a.validSandboxPrefs(p.sandboxPreferences); err != nil {
+		return "Error: " + err.Error(), nil
+	}
+	approval := map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "network": p.Network, "artifacts": p.Artifacts}
 	if skill != "" {
 		approval["skill"] = skill
 	}
-	if e := s.send("sandbox_approval", approval); e != nil {
-		return "Error: client disconnected", nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	heartbeat := time.NewTicker(8 * time.Second)
-	defer heartbeat.Stop()
-	waiting := true
-	for waiting {
-		select {
-		case <-ctx.Done():
-			return "Error: request ended before approval", nil
-		case <-timer.C:
-			event.Error = "Sandbox approval expired"
-			return sendResult()
-		case <-heartbeat.C:
-			if s.send("status", map[string]string{"name": input.Tool, "state": "waiting"}) != nil {
-				return "Error: client disconnected", nil
-			}
-		case approve := <-pending.reply:
-			if !approve || !time.Now().Before(pending.expires) {
-				event.Error = "Sandbox execution was not approved"
+	if p.Approval == "auto" {
+		if err := s.send("sandbox_auto", approval); err != nil {
+			return "Error: could not record automatic sandbox command; no code ran", nil
+		}
+	} else {
+		approval["expires_in_seconds"] = int(wait.Seconds())
+		pending := &pendingSandbox{chat: chat, user: u.ID, session: u.sessionID, expires: time.Now().Add(wait), reply: make(chan bool, 1)}
+		a.sandboxApprovals.Store(key, pending)
+		defer a.sandboxApprovals.Delete(key)
+		if e := s.send("sandbox_approval", approval); e != nil {
+			return "Error: client disconnected", nil
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		heartbeat := time.NewTicker(8 * time.Second)
+		defer heartbeat.Stop()
+		waiting := true
+		for waiting {
+			select {
+			case <-ctx.Done():
+				return "Error: request ended before approval", nil
+			case <-timer.C:
+				event.Error = "Sandbox approval expired"
 				return sendResult()
+			case <-heartbeat.C:
+				if s.send("status", map[string]string{"name": input.Tool, "state": "waiting"}) != nil {
+					return "Error: client disconnected", nil
+				}
+			case approve := <-pending.reply:
+				if !approve || !time.Now().Before(pending.expires) {
+					event.Error = "Sandbox execution was not approved"
+					return sendResult()
+				}
+				waiting = false
 			}
-			waiting = false
 		}
 	}
 	if ctx.Err() != nil {
 		return "Error: request ended before execution", nil
 	}
-	out, _, e := a.runSandbox(ctx, u, chat, input)
+	out, _, e := a.runSandbox(ctx, u, chat, input, p.Revision)
 	if e != nil {
 		event.State = "failed"
 		event.Error = e.Error()

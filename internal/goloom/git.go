@@ -43,10 +43,12 @@ type gitProfile struct {
 	Repos      []string `json:"allowed_repos"`
 }
 type gitState struct {
-	Repo, Branch, Head string
-	ChatID             string
-	Manifest           map[string]string
-	Isolated           bool
+	Repo, Branch, Head                          string
+	ChatID                                      string
+	Manifest                                    map[string]string
+	Isolated                                    bool
+	WorkflowMode, WorkflowBase, WorkflowPending string
+	WorkflowBranches                            []string
 }
 type gitChange struct {
 	Name     string `json:"name"`
@@ -192,8 +194,8 @@ func (a *App) gitJSON(ctx context.Context, key, method, endpoint string, payload
 		return errors.New("Could not connect to GitHub")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return fmt.Errorf("GitHub returned HTTP %d", res.StatusCode)
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
+		return gitHTTPError(res.StatusCode)
 	}
 	d := json.NewDecoder(io.LimitReader(res.Body, 4<<20))
 	if d.Decode(v) != nil || d.Decode(&struct{}{}) != io.EOF {
@@ -359,7 +361,7 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	s := gitState{ChatID: c}
 	var raw []byte
-	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest,isolated FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw, &s.Isolated)
+	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest,isolated, workflow_mode,workflow_base,workflow_branches,workflow_pending FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw, &s.Isolated, &s.WorkflowMode, &s.WorkflowBase, &s.WorkflowBranches, &s.WorkflowPending)
 	if e != nil {
 		return s, e
 	}
@@ -369,7 +371,7 @@ func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	return s, nil
 }
 func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitStatus, error) {
-	out := gitStatus{CanWrite: a.cfg.gitRepos[s.Repo], Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
+	out := gitStatus{CanWrite: a.allowGitCommit(s), Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
 	dir := owner + "/" + c
 	var entries []fileEntry
 	if !s.Isolated {
@@ -571,7 +573,7 @@ type gitAddition struct {
 }
 
 func (a *App) commitGit(ctx context.Context, key string, s gitState, headline string, changes []gitChange) (string, error) {
-	if !a.cfg.gitRepos[s.Repo] {
+	if !a.allowGitCommit(s) {
 		return "", errors.New("Publication is not enabled for this repository")
 	}
 	adds := []gitAddition{}
@@ -637,6 +639,10 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 404, "No enabled GitHub workspace snapshot")
 		return
 	}
+	if s.WorkflowMode != "" {
+		fail(w, 403, "This workspace uses its per-chat GitHub workflow; use the workflow panel")
+		return
+	}
 	if !a.cfg.gitRepos[s.Repo] {
 		fail(w, 403, "This public repository is read-only; publication is not enabled for it")
 		return
@@ -670,6 +676,15 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 409, e.Error())
 		return
 	}
+	e = a.saveCommitResult(ctx, u, c, s, p, head)
+	if e != nil {
+		reply(w, 200, map[string]string{"commit": head, "warning": "GitHub commit succeeded; local snapshot could not be updated. Import into a new workspace."})
+		return
+	}
+	reply(w, 200, map[string]string{"commit": head})
+}
+
+func (a *App) saveCommitResult(ctx context.Context, u user, c string, s gitState, p gitStatus, head string) error {
 	for _, ch := range p.Changes {
 		if !strings.Contains(ch.Name, "/") && (ch.Status == "new" || ch.Status == "modified") {
 			s.Manifest[ch.Name] = blobID(ch.data)
@@ -681,7 +696,7 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 	tx, e := a.db.Begin(ctxSave)
 	if e == nil {
 		defer tx.Rollback(ctxSave)
-		tag, err := tx.Exec(ctxSave, `UPDATE git_workspaces SET head=$1,manifest=$2 WHERE user_id=$3 AND chat_id=$4 AND head=$5`, head, b, u.ID, c, s.Head)
+		tag, err := tx.Exec(ctxSave, `UPDATE git_workspaces SET head=$1,manifest=$2 WHERE user_id=$3 AND chat_id=$4 AND head=$5 AND branch=$6`, head, b, u.ID, c, s.Head, s.Branch)
 		e = err
 		if e == nil && tag.RowsAffected() != 1 {
 			e = errors.New("snapshot changed")
@@ -693,9 +708,5 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 			e = tx.Commit(ctxSave)
 		}
 	}
-	if e != nil {
-		reply(w, 200, map[string]string{"commit": head, "warning": "GitHub commit succeeded; local snapshot could not be updated. Import into a new workspace."})
-		return
-	}
-	reply(w, 200, map[string]string{"commit": head})
+	return e
 }

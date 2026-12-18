@@ -32,7 +32,7 @@ test('built workspace login, chat streaming, provider credentials, files and acc
   let files = [];
   let model = 'fixture/model';
   let imported = false, pushed = false, configured = false;
-  const link = {repo:'demo/repository',branch:'main',expected_head:'fixture-head',preview_id:'fixture-preview'};
+  const link = {repo:'demo/repository',branch:'goloom/chat-fix/example',can_write:true,expected_head:'fixture-head',preview_id:'fixture-preview'};
   const chat = {id:'chat-fixture',title:'Example dialogue'};
   const provider = () => ({id:'fixture',kind:'deepseek',name:'Fixture provider',model,has_key:true});
   const fixture = async (path,options) => {
@@ -81,13 +81,14 @@ test('built workspace login, chat streaming, provider credentials, files and acc
       return imported ? json({...link,changes:pushed?[]:[{name:'summary.md',status:'modified'}]}) : json({error:'No imported repository'},404);
     }
     if (path === git+'/import' && method === 'POST') {
-      assert.deepEqual(JSON.parse(options.body),{repo:link.repo,branch:link.branch});
+      assert.deepEqual(JSON.parse(options.body),{repo:link.repo,branch:'main'});
       imported = true;
       return json({},201);
     }
     if (path === git+'/diff?name=summary.md') return json({diff:'+ Example result'});
-    if (path === git+'/push' && method === 'POST') {
-      assert.deepEqual(JSON.parse(options.body),{expected_head:'fixture-head',preview_id:'fixture-preview',message:'Example commit',confirm:true});
+    if (path === git+'/workflow' && method === 'GET') return json({...link,base:'main',sha:link.expected_head,mode:'manual',feature_branch:link.branch,branch_prefix:'goloom/chat-fix/',has_key:true,enabled:true});
+    if (path === git+'/workflow' && method === 'POST') {
+      assert.deepEqual(JSON.parse(options.body),{action:'push',expected_head:'fixture-head',preview_id:'fixture-preview',message:'Example commit',confirm:true});
       pushed = true;
       return json({commit:'fixture-commit'});
     }
@@ -385,7 +386,7 @@ test('streamed sandbox code stays inert and requires one explicit chat-scoped de
     if (path==='/api/chats/active/messages' && opt.method==='GET') return json([]);
     if(path==='/api/chats/active/runs' && opt.method==='POST')return json({id:'r1',chat_id:'active',status:'running'},202);
     if(path==='/api/chats/active/runs/r1/events?after=0')return json({run:{id:'r1',status:'running'},events:[{seq:1,name:'sandbox_approval',data:{id:'approval',tool:'python_exec',source:'print("<img>")',expires_in_seconds:5}}]});
-    if(path==='/api/chats/active/runs/r1/events?after=1')return json({run:{id:'r1',status:modelStream?'done':'running'},events:modelStream?[{seq:2,name:'sandbox_result',data:{id:'approval',state:'completed',stdout:'<img>',exit_code:0,files:[{name:'result.txt',size:5}]}},{seq:3,name:'done',data:{}}]:[]});
+    if(path==='/api/chats/active/runs/r1/events?after=1')return json({run:{id:'r1',status:modelStream?'done':'running'},events:modelStream?[{seq:2,name:'sandbox_result',data:{id:'approval',state:'completed',stdout:'<img>',exit_code:0,files:[{name:'result.txt',size:5}]}},{seq:3,name:'sandbox_auto',data:{id:'next',tool:'bash_exec',source:'echo "<img>"',network:'artifacts',artifacts:['fixture']}},{seq:4,name:'sandbox_result',data:{id:'next',state:'completed',stdout:'<img>',exit_code:0}},{seq:5,name:'done',data:{}}]:[]});
     if(path==='/api/chats/active/sandbox-approval/approval'){
       assert.deepEqual(JSON.parse(opt.body),{approve:true});modelStream=true;
       return new Response(null,{status:204});
@@ -407,6 +408,8 @@ test('streamed sandbox code stays inert and requires one explicit chat-scoped de
     assert.equal(calls.filter(x=>x.path.includes('/sandbox-approval/')).length,1);
     assert.deepEqual(Array.from(q('.sandbox-result').querySelectorAll('pre'),pre=>pre.textContent),['print("<img>")','<img>']);
     assert.equal(q('.sandbox-result img'),null);
+    const auto=Array.from(window.document.querySelectorAll('.sandbox-result')).find(el=>el.querySelector('summary').textContent==='Автозапуск · Bash');
+    assert.match(auto.textContent,/fixture/);assert.equal(auto.querySelector('pre').textContent,'echo "<img>"');assert.equal(auto.querySelector('img,button'),null);
   } finally { if (typeof window.close==='function') window.close(); }
 });
 
@@ -672,7 +675,7 @@ test('ordinary member opens installed Skills from Settings, reads sanitized Mark
     assert.equal(b.q('.skill-title').textContent,'Работа с Git');
     assert.equal(b.q('.skill-summary').textContent,'Снимок и diff');
     assert.deepEqual(Array.from(b.window.document.querySelectorAll('.skill-kind'),s=>s.textContent),['Инструкция','Действие']);
-    assert.match(b.q('.skill-requirement').textContent,/нужно подтверждение/);
+    assert.match(b.q('.skill-requirement').textContent,/по режиму этого чата/);
     assert.equal(detailRequests.length,0);
     card.open=true;
     await waitFor(()=>b.q('.skill-guide strong')?.textContent==='Прочти diff');
@@ -680,4 +683,90 @@ test('ordinary member opens installed Skills from Settings, reads sanitized Mark
     card.open=false;card.open=true;
     assert.deepEqual(detailRequests,['GET']);
   } finally {if (typeof b.window.close==='function') b.window.close();}
+});
+
+test('chat tool controls persist opt-in, revert, and review exact Git refs through the built app',async()=>{
+  const id='policy-ci',base='main',prefix='goloom/policy-c/',repo='demo/project',head='a'.repeat(40),other='b'.repeat(40);
+  const chat='/api/chats/'+id,git=chat+'/git',saves=[],posts=[],prompts=[];
+  let sandbox={approval:'confirm',network:'offline',artifacts:[]},catalog=true,accept=false,mode='off',branch=base,feature='',draft=true;
+  const pr={number:4,title:'Новая функция',head:prefix+'fix',base,sha:head,state:'open',can_manage:true};
+  const b=browserFixture(async(path,opt)=>{
+    if(path==='/api/version')return json(fakeVersion);
+    if(path==='/api/me')return json(users[2]);
+    if(path==='/api/chats')return json([{id,title:'Git fixture'}]);
+    if(path==='/api/providers'||path===chat+'/files'||path===chat+'/messages')return json([]);
+    if(path===chat+'/runs/latest')return json(null);
+    if(path==='/api/sandbox/status')return json({ready:true,detail:'Готова'});
+    if(path===chat+'/sandbox/preferences'){
+      if(opt.method==='PUT'){sandbox=JSON.parse(opt.body);saves.push(sandbox);}
+      return json({...sandbox,network_available:catalog,available_artifacts:catalog?[{id:'go',filename:'go.tgz',sha256:head}]:[]});
+    }
+    if(path==='/api/git/settings')return json({enabled:true,public_read:true,has_key:true});
+    if(path===git+'/status')return json({repo,branch,expected_head:head,changes:[],can_write:branch===feature,preview_id:'ok'});
+    if(path===git+'/workflow'){
+      const state=()=>({repo,branch,sha:head,base,mode,enabled:mode!=='off',has_key:true,branch_prefix:prefix,owned_branches:feature?[feature]:[],feature_branch:branch===feature?feature:''});
+      if(opt.method==='GET')return json(state());
+      const body=JSON.parse(opt.body);
+      if(opt.method==='PUT'){assert.equal(body.repo,repo);assert.equal(body.confirm,true);mode=body.mode;return json(state());}
+      posts.push(body);
+      if(body.action==='branches')return json({branches:[{name:base,sha:other,protected:true},{name:prefix+'unowned',sha:head}]});
+      if(body.action==='create_branch'){feature=branch=body.branch;return json({branch,sha:head});}
+      if(body.action==='switch_branch'){branch=body.branch;return json({branch,sha:other});}
+      if(body.action==='open_pr'||body.action==='pr_view')return json({pr:{...pr,draft}});
+      if(body.action==='prs')return json({prs:[{...pr,draft}]});
+      if(body.action==='ready_pr'){draft=false;return json({pr:{...pr,draft}});}
+      if(body.action==='merge_pr')return json({merged:true,sha:other});
+      if(body.action==='review_pr')return json({review_id:42});
+      throw Error('Unexpected workflow op');
+    }
+    throw Error('Unexpected '+path);
+  },'https://workspace.example/chat/'+id);
+  const {window,q,all}=b;
+  window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  window.confirm=message=>{prompts.push(message);return accept;};
+  const btn=t=>all('button').find(x=>x.textContent===t), forms=()=>q('.workflow-grant'), setting=()=>q('.chat-permissions');
+  try{
+    window.eval(await buildClient());
+    (await waitFor(()=>q('#files')&&!q('#files').disabled?q('#files'):null)).click();
+    const sandboxArea=await waitFor(()=>q('.sandbox-actions'));sandboxArea.open=true;
+    let f=await waitFor(setting);
+    assert.deepEqual([f.elements.approval.value,f.elements.network.value],['confirm','offline']);
+    f.elements.approval.value='auto';f.elements.network.value='artifacts';f.elements.network.dispatchEvent(new window.Event('change'));f.requestSubmit();
+    assert.equal(saves.length,0);assert.match(q('.chat-permissions .feedback').textContent,/Выберите/);
+    f.querySelector('[name=artifact]').checked=true;f.requestSubmit();
+    assert.equal(saves.length,0);assert.equal(prompts.length,1);
+    accept=true;f.requestSubmit();
+    await waitFor(()=>setting()!==f && setting()?.elements.approval.value==='auto');f=setting();
+    assert.deepEqual(saves,[{approval:'auto',network:'artifacts',artifacts:['go']}]);
+    f.elements.approval.value='confirm';f.elements.network.value='offline';f.requestSubmit();
+    await waitFor(()=>setting()!==f&&setting()?.elements.network.value==='offline');
+    assert.deepEqual(saves[1],{approval:'confirm',network:'offline',artifacts:[]});
+    catalog=false;sandboxArea.open=false;await new Promise(r=>setTimeout(r,10));sandboxArea.open=true;
+    await waitFor(()=>setting()?.elements.network.options[1].disabled);
+    assert.match(setting().textContent,/нет доступных зависимостей/);
+    q('#git-workspace').click();await waitFor(forms);
+    assert.equal(forms().elements.mode.value,'off');assert.equal(btn('Создать и переключиться'),undefined);
+    let g=forms();g.elements.mode.value='auto';accept=false;g.requestSubmit();assert.equal(mode,'off');
+    accept=true;g.requestSubmit();await waitFor(()=>forms()!==g&&forms()?.elements.mode.value==='auto');
+    let create=q('input[name=suffix]').form;create.elements.suffix.value='fix';create.requestSubmit();
+    await waitFor(()=>q('.git-identity')?.textContent.includes(prefix+'fix'));
+    assert.deepEqual(posts.at(-1),{action:'create_branch',branch:prefix+'fix',expected_head:head,confirm:true});
+    let open=q('input[name=title]').form;open.elements.title.value='Новая функция';open.elements.body.value='Проверьте изменения';open.requestSubmit();
+    await waitFor(()=>btn('Передать на ревью'));
+    assert.equal(posts.at(-1).action,'open_pr');assert.equal(posts.at(-1).expected_head,head);
+    assert.equal(btn('Слить PR #4'),undefined);
+    accept=false;btn('Передать на ревью').click();assert.equal(posts.at(-1).action,'open_pr');
+    accept=true;btn('Передать на ревью').click();await waitFor(()=>btn('Слить PR #4'));
+    assert.deepEqual(posts.at(-1),{action:'ready_pr',number:4,expected_head:head,confirm:true});
+    const review=q('select[name=event]').form;review.elements.body.value='Проверено';review.requestSubmit();
+    await waitFor(()=>q('.git-workflow .feedback').textContent.includes('Отзыв отправлен'));
+    assert.deepEqual(posts.at(-1),{action:'review_pr',number:4,expected_head:head,event:'COMMENT',body:'Проверено',confirm:true});
+    accept=false;btn('Слить PR #4').click();assert.equal(posts.at(-1).action,'review_pr');assert.match(prompts.at(-1),/main/);
+    accept=true;btn('Слить PR #4').click();await waitFor(()=>q('.git-panel>.feedback').textContent.includes('слит'));
+    assert.deepEqual(posts.at(-1),{action:'merge_pr',number:4,expected_head:head,confirm:true});
+    btn('Список веток').click();await waitFor(()=>btn('Переключиться'));assert.equal(all('button').filter(x=>x.textContent==='Переключиться').length,1);
+    btn('Переключиться').click();await waitFor(()=>q('.git-panel>.feedback').textContent.includes('Рабочая ветка'));
+    assert.deepEqual(posts.at(-1),{action:'switch_branch',branch:base,target_head:other,expected_head:head,confirm:true});
+    g=forms();g.elements.mode.value='off';g.requestSubmit();await waitFor(()=>forms()!==g&&forms()?.elements.mode.value==='off');assert.equal(btn('Создать и переключиться'),undefined);
+  }finally{if(typeof window.close==="function")window.close();}
 });

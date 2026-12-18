@@ -34,7 +34,7 @@ func (a *App) pulseWorkspaceSpecs() []toolSpec {
 	tools = append(tools, spec("sandbox_status", "Check if this server currently supports real offline Bash and Python, why it is unavailable and whether the user must approve a script. No command is executed."))
 	tools = append(tools, pulseCodingSpecs()...)
 	if a.sandbox != nil {
-		t := spec("sandbox_exec", "Propose Python or Bash (including sed/grep) for an offline, temporary sandbox using selected chat files. The user must approve the exact language and code in this chat. No host shell, network or credentials.", "cmd")
+		t := spec("sandbox_exec", "Propose Python or Bash (including sed/grep) for an offline, temporary sandbox using selected chat files. Exact code follows this chat’s confirm/auto preference. No host shell, sockets or credentials. sandbox_status reports selected pinned dependency files.", "cmd")
 		t.Function.Parameters["properties"].(map[string]any)["language"] = map[string]any{"type": "string", "enum": []string{"bash", "python"}, "description": "Defaults to bash for older clients."}
 		tools = append(tools, t)
 	}
@@ -65,7 +65,26 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 		if !decodeToolArgs(t.Function.Args, &struct{}{}) {
 			return "Error: sandbox_status takes no arguments", nil
 		}
-		return toolJSON(a.checkSandbox(ctx)), nil
+		status := a.checkSandbox(ctx)
+		if !status.Ready || a.db == nil {
+			return toolJSON(status), nil
+		}
+		p, e := a.sandboxPolicy(ctx, u, chat)
+		if e != nil {
+			return "Error: could not verify chat sandbox policy", nil
+		}
+		paths := []string{}
+		for _, id := range p.Artifacts {
+			if dep, ok := a.cfg.sandboxArtifacts[id]; ok {
+				paths = append(paths, "/workspace/"+artifactDir+"/"+dep.Filename)
+			}
+		}
+		return toolJSON(struct {
+			sandboxAvailability
+			sandboxPreferences
+			NetworkAvailable bool     `json:"network_available"`
+			Files            []string `json:"dependency_paths"`
+		}{status, p.sandboxPreferences, len(a.cfg.sandboxArtifacts) > 0, paths}), nil
 	case "workspace_info":
 		if !decodeToolArgs(t.Function.Args, &struct{}{}) {
 			return "Error: workspace_info takes no arguments", nil

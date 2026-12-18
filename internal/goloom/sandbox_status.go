@@ -33,7 +33,7 @@ func (a *App) checkSandbox(ctx context.Context) sandboxAvailability {
 	if res.StatusCode != http.StatusNoContent || res.Header.Get("X-GoLoom-Sandbox") != "offline-v1" {
 		return sandboxAvailability{"incompatible", false, "Брокер не подтвердил готовность. Обновите брокер и проверьте его журнал запуска."}
 	}
-	return sandboxAvailability{"ready", true, "Bash и Python доступны в изолированной песочнице. Агент предлагает команду; перед запуском вы подтверждаете точный код."}
+	return sandboxAvailability{"ready", true, "Bash и Python доступны в изолированной песочнице. Режим подтверждения и доступ к зависимостям задаются отдельно для каждого чата."}
 }
 func (a *App) sandboxStatusHTTP(w http.ResponseWriter, r *http.Request, _ user) {
 	w.Header().Set("Cache-Control", "no-store")

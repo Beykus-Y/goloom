@@ -68,8 +68,8 @@ func (a *App) specs() []toolSpec {
 	}
 	if a.sandbox != nil {
 		tools = append(tools,
-			spec("python_exec", "Propose Python for an offline workspace task. The user must approve this exact script before it runs; never place secrets in code.", "source"),
-			spec("bash_exec", "Propose Bash for an offline workspace task. The user must approve this exact script before it runs; never place secrets in code.", "source"))
+			spec("python_exec", "Propose Python for an offline workspace task. Exact scripts use the chat owner’s confirm/auto mode. An offline process may read configured dependencies in /workspace/goloom-deps; no credentials.", "source"),
+			spec("bash_exec", "Propose Bash for an offline workspace task. Exact scripts use the chat owner’s confirm/auto mode. An offline process may read configured dependencies in /workspace/goloom-deps; no credentials.", "source"))
 	}
 	return tools
 }

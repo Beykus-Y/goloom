@@ -1,6 +1,6 @@
 # Optional offline execution on a VPS
 
-The web service starts without an execution broker. When the broker is enabled, the model may propose Python or Bash in chat. The authenticated user must review and approve that exact source for that chat and session within 30 seconds; rejection or expiry does not execute it. There is no auto-approve setting. Users can also submit a script manually from the Files panel. Each approved run streams its result and reports files written back to that chat. Only use this for trusted, benign workspace tasks, and inspect what any script reads or changes before approval. Do not mount a Docker socket into `goloom` or expose it over TCP. An app compromise must not have direct access to Docker.
+The web service starts without an execution broker. When the broker is enabled, the model may propose Python or Bash in chat. By default, the authenticated user must review and approve the exact source for that chat and session within 30 seconds; rejection or expiry does not execute it. Only an explicit per-chat opt-in enables automatic execution. Users can also submit a script manually from the Files panel. Each approved run streams its result and reports files written back to that chat. Only use this for trusted, benign workspace tasks, and inspect what any script reads or changes before approval. Do not mount a Docker socket into `goloom` or expose it over TCP. An app compromise must not have direct access to Docker.
 
 ## Enable on a dedicated Linux deployment
 
@@ -65,3 +65,32 @@ socket bind **не** делает Docker API «только для чтения�
 исполнителя используйте отдельный rootless daemon/аккаунт без посторонних
 контейнеров и секретов. Если текущий брокер не прошёл стартовую проверку,
 рабочий веб-интерфейс остаётся доступен, а командный инструмент пропадает.
+
+## Режимы одного чата и каталог сетевых зависимостей
+
+В каждом существующем или новом чате по умолчанию действует «Подтверждать» +
+«Без сети». Переключение на «Автоматически» в интерфейсе владельца чата
+разрешает этому чату запускать код **без отдельного вопроса на каждый скрипт**;
+это не даёт прав на GitHub, секреты, хост или другие чаты. В журнале
+отображаются точный код и результат. Можно вернуться к ручному режиму.
+Смена режима до отправки задания брокеру отменяет устаревшее разрешение;
+уже запущенный процесс не отзывается задним числом.
+
+«С зависимостями» означает не подключение процесса к интернету. Веб-сервис
+может получить неизменяемые файлы **только** из каталога, заданного оператором.
+Оба режима используют один и тот же rootless-контейнер с отключённой сетью.
+В `.env` задайте JSON-массив (до 16 записей), используя фактический SHA-256
+релизного файла. Пример формата; URL и контрольную сумму замените своими:
+```dotenv
+GOLOOM_SANDBOX_ARTIFACTS='[{"id":"test-fixture","filename":"fixture.json","url":"https://assets.example.org/v1/fixture.json","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]'
+```
+Пересоберите приложение и брокер, закрепите обновлённый worker для файлов
+больше 256 КиБ. Владелец чата выбирает 1–4 файла. Файлы доступны только
+в одноразовом `/workspace/goloom-deps/<filename>`, не распаковываются и
+не запускаются автоматически. Максимум 1 МиБ на файл, 3 МиБ на выбранный
+комплект, до 4 МиБ вместе с вложенными исходниками. Неизвестный ID, конфликт
+имени, изменение SHA или размера сверх лимита отменяют запуск. Изменение
+имени файла или SHA в каталоге требует повторного выбора в этом чате.
+Нет передачи PAT, учётных данных, файлов рабочей области или поискового запроса
+в сеть: фиксированный HTTPS GET, только публичные IP, без cookie, прокси,
+редиректов и query string. Без каталога доступен только офлайн-режим.

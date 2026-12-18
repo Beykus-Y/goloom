@@ -203,7 +203,7 @@ var actionRequirements = map[string]string{
 const bashCheckScript = "set -euo pipefail\npwd\ngit --version\ngrep --version | sed -n '1p'\nsed --version | sed -n '1p'"
 
 func skillSpec() toolSpec {
-	s := spec("execute_skill", "Discover guides and runnable actions with name=list. A guide returns its text. A built-in action returns real scoped tool output; mode=read only shows documentation. workspace-inventory lists chat files, git-review inspects a pinned Pulse snapshot (optional path for diff), bash-check proposes a fixed diagnostic requiring sandbox approval. No arbitrary commands or permissions from Markdown.", "name")
+	s := spec("execute_skill", "Discover guides and runnable actions with name=list. A guide returns its text. A built-in action returns real scoped tool output; mode=read only shows documentation. workspace-inventory lists chat files, git-review inspects a pinned Pulse snapshot (optional path for diff), bash-check runs a fixed diagnostic under this chat’s sandbox approval policy. No arbitrary commands or permissions from Markdown.", "name")
 	p := s.Function.Parameters["properties"].(map[string]any)
 	p["mode"] = map[string]any{"type": "string", "enum": []string{"read", "run"}}
 	p["path"] = map[string]any{"type": "string", "description": "Optional changed path for git-review only."}

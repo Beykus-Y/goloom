@@ -2,6 +2,7 @@ import {api} from './api.js';
 import {errorText as errors, providerError} from './errors.js';
 import {mountAdmin, roleText} from './admin.js';
 import {mountSkills} from './skills.js';
+import {mountSandboxPreferences,mountGitWorkflow} from './chat-permissions.js';
 import {markdownRenderer} from './markdown.js';
 import 'katex/dist/katex.min.css';
 import './style.css';
@@ -122,7 +123,7 @@ function shell() {
           ${isAdmin() ? '<button type="button" class="tab" data-section="admin">Админка</button>' : ''}
         </nav>
         <div class="chat-title" id="title"></div>
-        <button type="button" class="button quiet files-button" id="files">${icon('attach',17)} <span>Файлы</span></button>
+        <button type="button" class="button quiet files-button" id="files">${icon('attach',17)} <span>Файлы и инструменты</span></button>
       </header>
       <div id="file-strip" class="file-strip" aria-label="Файлы чата для скачивания" hidden></div>
       <section id="feed" aria-label="Переписка" tabindex="0"></section>
@@ -699,7 +700,7 @@ function renderApprovals() {
   if (!client) return;
   const card=element('section','approval-card');
   card.append(element('strong',null,'Разрешить выполнение кода?'),element('p','muted',
-    (client.skill?'Навык '+client.skill+' · ':'')+(client.tool==='python_exec'?'Python':'Bash')+' · Только в песочнице этого чата, без сети.'));
+    (client.skill?'Навык '+client.skill+' · ':'')+(client.tool==='python_exec'?'Python':'Bash')+' · '+sandboxAccess(client)));
   const code=element('pre','sandbox-output',client.source);
   card.append(code);
   const info=element('p','feedback');
@@ -729,11 +730,21 @@ function renderApprovals() {
   yes.disabled=no.disabled=Boolean(client.pending);
   controls.append(yes,no); card.append(controls); box.append(card);
 }
+function sandboxAccess(data) {
+  const ids=Array.isArray(data.artifacts)?data.artifacts.filter(a=>typeof a==='string').slice(0,4):[];
+  return data.network==='artifacts'?'Зависимости: '+(ids.join(', ')||'из списка сервера')+'. Без прямого доступа в интернет.':'Без сети.';
+}
+function sandboxTrace(data) {
+  const details=element('details','sandbox-result');
+  details.append(element('summary',null,'Автозапуск · '+(data.tool==='python_exec'?'Python':'Bash')),
+    element('p','muted',sandboxAccess(data)),element('pre','sandbox-output',String(data.source??'').slice(0,16000)));
+  return details;
+}
 function sandboxRequest(id,data) {
   if (typeof data?.id!=='string' || typeof data?.source!=='string' ||
       !['bash_exec','python_exec'].includes(data.tool)) return;
   const timeout=Math.min(300,Math.max(1,Number(data.expires_in_seconds)||1));
-  const client={id:data.id,chat:id,source:data.source,tool:data.tool,skill:data.skill==='bash-check'?data.skill:'',expires:Date.now()+1000*timeout};
+  const client={id:data.id,chat:id,source:data.source,tool:data.tool,network:data.network,artifacts:data.artifacts,skill:data.skill==='bash-check'?data.skill:'',expires:Date.now()+1000*timeout};
   state.approvals.set(id,client);
   if (state.active===id) {renderApprovals(); scrollFeed(true);}
   setTimeout(()=>{
@@ -793,6 +804,7 @@ function runJournal(id,run,container){
         if(!Number.isSafeInteger(seq)||seq<=cursor)continue;cursor=seq;
         // Final assistant text is already in its message; skip token-by-token repetition.
         if(name==='delta'||name==='ping')continue;
+        if(name==='sandbox_auto'){const li=element('li');li.append(sandboxTrace(item));list.append(li);continue;}
         const label={pulse:'Исполнитель',status:'Состояние',sandbox_approval:'Запрос разрешения',sandbox_result:'Песочница',workspace_files:'Файлы',done:'Завершено',error:'Ошибка'}[name]||'Событие';
         const value=[item?.agent,item?.name,item?.state,item?.error].filter(x=>typeof x==='string').join(' · ');
         list.append(element('li',null,label+(value?' · '+value.slice(0,240):'')));
@@ -824,6 +836,7 @@ async function observe(id, run, output) {
         if(name==='sandbox_result')sandboxResult(id,data,output);
         if(!visible())continue;
         if(name==='status')feedback(q('#status'),toolStatus(data));
+        if(name==='sandbox_auto')output.closest('.message')?.append(sandboxTrace(data));
         if(name==='pulse')renderPulseEvent(output,data);
         if(name==='workspace_files'){showMessageFiles(output.parentElement,id,data.files);refreshFileStrip(id);}
         if(name==='error')showError(providerError(data));
@@ -878,9 +891,9 @@ async function files() {
   container.innerHTML = `<p class="muted">Ассистент видит файлы этого чата. Загружайте только то, что хотите использовать в текущей переписке.</p>
     <form class="upload"><label>Выберите файл<input type="file" name="file" required></label><button type="submit" class="button primary">Загрузить</button><label class="git-confirm upload-replace"><input type="checkbox" name="replace"> Заменить файл с таким же именем</label></form>
     <p class="feedback" aria-live="polite"></p><ul class="file-list"></ul><div class="file-actions"><button class="link-button" id="refresh-files" type="button">Обновить список</button><button class="link-button" id="git-workspace" type="button">Git в этом чате</button></div>
-    <details class="sandbox-actions"><summary>Bash и Python в песочнице</summary>
+    <details class="sandbox-actions"><summary>Песочница: режимы, Bash и Python</summary>
       <p class="feedback" data-sandbox-state role="status">Проверяем подключение…</p>
-      <p class="muted">Запускается только код из поля ниже, в папке этого чата и без доступа к сети. Песочницу должен включить администратор.</p>
+      <div data-sandbox-preferences></div><h4>Разовый ручной запуск</h4><p class="muted">Код ниже запускается отдельно от агента в этой песочнице.</p>
       <form class="settings-form" id="sandbox-form">
         <label>Язык <select name="tool"><option value="python_exec">Python</option><option value="bash_exec">Bash</option></select></label>
         <label>Код <textarea name="source" rows="5" required spellcheck="false" maxlength="16000" autocomplete="off"></textarea></label>
@@ -932,7 +945,7 @@ async function files() {
       runButton.disabled=!status.ready;
     } catch(e) {statusBox.textContent=errors(e);runButton.disabled=true;}
   };
-  q('.sandbox-actions',container).addEventListener('toggle',event=>{if(event.target.open)void refreshSandbox();});
+  q('.sandbox-actions',container).addEventListener('toggle',event=>{if(event.target===event.currentTarget && event.target.open){void refreshSandbox();void mountSandboxPreferences(q('[data-sandbox-preferences]',container),id);}});
 
   sandboxForm.onsubmit = event => {
     event.preventDefault();
@@ -1249,8 +1262,8 @@ async function gitSettings(box) {
         <p class="feedback" aria-live="polite"></p>
       </form>`;
     q('#git-config',box).textContent = config.public_read
-      ? 'Читать можно публичные репозитории GitHub без токена. Для отправки нужны токен, разрешение на запись в этот репозиторий и ручное подтверждение.'
-      : config.enabled ? 'Доступны только репозитории, разрешённые администратором. Импорт и отправка изменений запускаются вручную.' : 'Администратор не включил интеграцию с GitHub.';
+      ? 'Публичные репозитории можно читать без токена. Для записи сохраните токен и выберите режим доступа в чате: «Файлы и инструменты → Git в этом чате».'
+      : config.enabled ? 'Доступны репозитории, разрешённые администратором. Режим записи выбирается отдельно в каждом чате.' : 'Администратор не включил интеграцию с GitHub.';
     const form = q('form',box), info = q('.feedback',box);
     const keyState = q('#git-key-state',box);
     form.elements.author_name.value = config.author_name ?? '';
@@ -1362,26 +1375,39 @@ async function gitWorkspace(id) {
     };
     statusArea.append(wrapper);
   }
+  let gitView=0;
   async function refresh(submitter) {
+    const version=++gitView;
     return lock(submitter,async()=>{
       if (!live()) return;
+      const keepWorkflowOpen=Boolean(statusArea.querySelector('.git-workflow')?.open);
       feedback(info,'Проверяем состояние рабочей папки…');
       statusArea.replaceChildren();
       try {
         const status = await api(endpoint+'/status');
-        if (!live()) return;
+        if (!live()||version!==gitView) return;
         feedback(info);
         if (!status?.repo) importForm();
-        else preview(status);
+        else {
+          const workflow=await api(endpoint+'/workflow').catch(()=>null);
+          if (!live()||version!==gitView) return;
+          preview(status,workflow);
+          if (keepWorkflowOpen) {const details=statusArea.querySelector('.git-workflow');if(details) details.open=true;}
+        }
       } catch(e) {
-        if (!live()) return;
+        if (!live()||version!==gitView) return;
         if (e.status === 404) {feedback(info); importForm();}
         else feedback(info,errors(e),'error');
       }
     });
   }
-  function preview(status) {
-    statusArea.replaceChildren();
+  function preview(status,workflow) {
+    const permissions=element('section');
+    statusArea.replaceChildren(permissions);
+    mountGitWorkflow(permissions,id,status,workflow,async message=>{
+      await refresh();
+      if(live())feedback(info,message);
+    });
     const ident = element('p','git-identity');
     ident.append(element('strong',null,status.repo),element('span',null,' / '+status.branch));
     const changes = Array.isArray(status.changes) ? status.changes : [];
@@ -1425,8 +1451,8 @@ async function gitWorkspace(id) {
       statusArea.append(element('p','muted','Ни один из этих файлов нельзя отправить.'));
       return;
     }
-    if (config.public_read && (status.can_write!==true || !config.has_key)) {
-      statusArea.append(element('p','muted','Просмотр доступен. Для отправки изменений нужны разрешение на запись и токен в настройках Git.'));
+    if (!config.has_key || status.can_write!==true || !workflow?.enabled || workflow.repo!==status.repo || workflow.branch!==status.branch || !workflow.feature_branch || workflow.branch===workflow.base || workflow.pending) {
+      statusArea.append(element('p','muted','Просмотр доступен. Для отправки подключите токен и разрешите запись в «Ветки, pull request и права агента», затем создайте или выберите рабочую ветку.'));
       return;
     }
     if (!status.expected_head || !status.preview_id) {
@@ -1448,8 +1474,8 @@ async function gitWorkspace(id) {
       lock(event.submitter,async()=>{
         try {
           feedback(info,'Отправляем проверенные изменения…');
-          const result = await api(endpoint+'/push',{method:'POST',body:{
-            expected_head:status.expected_head, preview_id:status.preview_id, message, confirm:true
+          const result = await api(endpoint+'/workflow',{method:'POST',body:{
+            action:'push',expected_head:status.expected_head, preview_id:status.preview_id, message, confirm:true
           }});
           if (!live()) return;
           await refresh();

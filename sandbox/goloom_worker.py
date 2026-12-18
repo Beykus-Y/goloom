@@ -102,7 +102,9 @@ def main():
             raise ValueError("Invalid source path")
         data = base64.b64decode(f["data"], validate=True)
         source_bytes += len(data)
-        if len(data) > 262144 or source_bytes > 4 << 20 or source_bytes + total > TOTAL_LIMIT:
+        # Verified dependency bytes are supplied by the app, not downloaded here.
+        limit = (1 << 20) if len(parts) == 2 and parts[0] == "goloom-deps" else 262144
+        if len(data) > limit or source_bytes > 4 << 20 or source_bytes + total > TOTAL_LIMIT:
             raise ValueError("Source input limit")
         dst = WORK.joinpath(*parts)
         dst.parent.mkdir(parents=True, exist_ok=True)

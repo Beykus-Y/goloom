@@ -172,11 +172,24 @@ func TestSkillActionsDispatchAndIsolation(t *testing.T) {
 }
 
 func TestSkillBashRequiresSameSessionExactApproval(t *testing.T) {
-	a := dummy(t)
-	a.cfg.skills = "../../skills"
+	ctx, db, cfg := accessFixture(t)
+	cfg.skills = "../../skills"
+	a, err := New(ctx, cfg, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
 	a.sandbox = &http.Client{Transport: neverSkillTransport{t}}
-	u := user{ID: id(), sessionID: id()}
-	chat := id()
+	h := a.Handler()
+	reg := apiAccess(t, h, "POST", "/api/auth/register", loginBody("skill-approval@example.test", ""), nil, 201)
+	cookie := reg.Result().Cookies()[0]
+	u := parseAccess[user](t, reg)
+	claim, ok := a.parse(cookie.Value)
+	if !ok {
+		t.Fatal("cannot read fixture session")
+	}
+	u.sessionID = claim.ID
+	chat := parseAccess[chat](t, apiAccess(t, h, "POST", "/api/chats", `{"title":"Skill approval"}`, cookie, 201)).ID
 	s := newStream(httptest.NewRecorder())
 	seen := false
 	s.record = func(name string, raw json.RawMessage) error {
@@ -202,7 +215,7 @@ func TestSkillBashRequiresSameSessionExactApproval(t *testing.T) {
 		}
 		return nil
 	}
-	got, _ := a.invokeSkill(context.Background(), u, chat, `{"name":"bash-check","mode":"run"}`, true, &s)
+	got, _ := a.invokeSkill(ctx, u, chat, `{"name":"bash-check","mode":"run"}`, true, &s)
 	if !seen || !strings.Contains(got, `"state":"denied"`) {
 		t.Fatal(got)
 	}

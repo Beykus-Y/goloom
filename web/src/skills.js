@@ -22,7 +22,7 @@ export async function mountSkills(box,{api, renderMarkdown, errorText}) {
       const heading=el('span','skill-title',skill.title||skill.name);
       const action=skill.kind==='action';
       summary.append(heading,el('span','skill-kind',action?'Действие':'Инструкция'),el('code','skill-id',skill.name));
-      if(action){const needs={workspace:'Файлы текущего чата',pulse_repo:'Pulse · нужен открытый репозиторий',approved_sandbox:'Песочница · нужно подтверждение кода'};summary.append(el('span','skill-requirement',needs[skill.requires]||'Выполняется в чате'));}
+      if(action){const needs={workspace:'Файлы текущего чата',pulse_repo:'Pulse · нужен открытый репозиторий',approved_sandbox:'Песочница · по режиму этого чата'};summary.append(el('span','skill-requirement',needs[skill.requires]||'Выполняется в чате'));}
       if(skill.description) summary.append(el('span','skill-summary',skill.description));
       const body=el('div','skill-guide message-body');
       item.append(summary,body); list.append(item);

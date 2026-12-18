@@ -32,6 +32,7 @@ type Config struct {
 	work, web, skills           string
 	webHosts                    map[string]bool
 	sandboxSocket, sandboxToken string
+	sandboxArtifacts            map[string]sandboxArtifact
 	gitRepos                    map[string]bool
 	ownerEmail, alibabaURL      string
 }
@@ -67,6 +68,11 @@ func LoadConfig() (Config, error) {
 		}
 	}
 	c.gitRepos = gitRepos(os.Getenv("GOLOOM_GITHUB_REPOS"))
+	artifacts, artifactErr := parseSandboxArtifacts(os.Getenv("GOLOOM_SANDBOX_ARTIFACTS"))
+	if artifactErr != nil {
+		return c, artifactErr
+	}
+	c.sandboxArtifacts = artifacts
 	c.sandboxSocket = os.Getenv("GOLOOM_SANDBOX_SOCKET")
 	c.sandboxToken = os.Getenv("GOLOOM_SANDBOX_TOKEN")
 	if err := validateSandboxConfig(c); err != nil {
@@ -118,6 +124,7 @@ type App struct {
 	runMu                  sync.Mutex
 	runWG                  sync.WaitGroup
 	sandboxApprovals       sync.Map
+	artifactCache          sync.Map // verified immutable data; at most 16 operator-configured objects per process
 	limiter                authLimiter
 }
 
@@ -196,9 +203,11 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
 		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS isolated boolean NOT NULL DEFAULT false`,
+		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS workflow_mode text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_base text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_branches text[] NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS workflow_pending text NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS git_source_edits(chat_id text NOT NULL REFERENCES git_workspaces(chat_id) ON DELETE CASCADE,path text NOT NULL,base_blob text NOT NULL,body bytea NOT NULL CHECK(octet_length(body)<=262144),PRIMARY KEY(chat_id,path))`,
 		`CREATE TABLE IF NOT EXISTS memories (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 	}
+	statements = append(statements, `ALTER TABLE chats ADD COLUMN IF NOT EXISTS sandbox_preferences jsonb NOT NULL DEFAULT '{"approval":"confirm","network":"offline","artifacts":[]}'::jsonb, ADD COLUMN IF NOT EXISTS sandbox_pref_revision bigint NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS sandbox_artifact_pins jsonb NOT NULL DEFAULT '{}'::jsonb`)
 	statements = append(statements, runSchema...)
 	statements = append(statements, pulseGenerationSchema, legacyLeaseSchema)
 	for _, s := range statements {
@@ -232,9 +241,14 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/git/settings", a.auth(a.gitSettings))
 	m.Handle("PUT /api/git/settings", a.auth(a.gitSettings))
 	m.Handle("POST /api/chats/{chat}/git/import", a.auth(a.gitImport))
+	for _, method := range []string{"GET", "PUT", "POST"} {
+		m.Handle(method+" /api/chats/{chat}/git/workflow", a.auth(a.gitWorkflowHTTP))
+	}
 	m.Handle("GET /api/chats/{chat}/git/status", a.auth(a.gitStatus))
 	m.Handle("GET /api/chats/{chat}/git/diff", a.auth(a.gitDiff))
 	m.Handle("POST /api/chats/{chat}/git/push", a.auth(a.gitPush))
+	m.Handle("GET /api/chats/{chat}/sandbox/preferences", a.auth(a.sandboxPrefsHTTP))
+	m.Handle("PUT /api/chats/{chat}/sandbox/preferences", a.auth(a.sandboxPrefsHTTP))
 	m.Handle("GET /api/sandbox/status", a.auth(a.sandboxStatusHTTP))
 	m.Handle("POST /api/chats/{chat}/sandbox", a.auth(a.sandboxRun))
 	m.Handle("POST /api/chats/{chat}/sandbox-approval/{id}", a.auth(a.sandboxApprove))
