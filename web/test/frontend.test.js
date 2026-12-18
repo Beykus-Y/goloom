@@ -80,6 +80,7 @@ test('Markdown allows common highlighted syntax, inline math and display KaTeX, 
 test('provider failures have actionable Russian guidance and hide arbitrary upstream messages', () => {
   assert.match(providerError({error:'Model provider returned HTTP 401'}),/API-ключ/);
   assert.match(providerError({error:'Model provider returned HTTP 429'}),/квот/);
+  assert.match(providerError({error:'Model provider returned HTTP 504'}),/подписку Dot/);
   assert.match(providerError({error:'unexpected raw provider credential fixture'}),/Проверьте провайдера/);
   assert.match(errorText(new ApiError(403,'Invalid, expired, or used invitation')),/Код приглашения/);
 });
@@ -88,7 +89,7 @@ test('structured provider validation survives the API client without exposing ra
   t.mock.method(globalThis,'fetch',async()=>Response.json({error:'internal context',code:'provider_host_not_allowed'},{status:400}));
   await assert.rejects(api('/providers',{method:'POST',body:{}}),error=>{
     assert.equal(error.code,'provider_host_not_allowed');
-    assert.match(errorText(error),/неразрешённом домене/);
+    assert.match(errorText(error),/публичный домен/);
     return true;
   });
 });

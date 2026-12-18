@@ -99,7 +99,7 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	}))
 	defer stub.Close()
 	// Keep provider approval checks exercised while replacing only the HTTP transport in this test.
-	cfgApp := Config{Origin: "https://chat.test", work: t.TempDir(), registration: true, encKey: []byte(strings.Repeat("x", 32)), sessionKey: []byte(strings.Repeat("y", 32)), customHosts: hosts("fixture.example"), gitRepos: gitRepos("fixture/approved")}
+	cfgApp := Config{Origin: "https://chat.test", work: t.TempDir(), registration: true, encKey: []byte(strings.Repeat("x", 32)), sessionKey: []byte(strings.Repeat("y", 32)), gitRepos: gitRepos("fixture/approved")}
 	a, e := New(ctx, cfgApp, db)
 	if e != nil {
 		t.Fatal(e)
@@ -143,8 +143,8 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	}
 	// Validate provider form errors and reuse the same write-only storage for Messages API.
 	for _, check := range []struct{ body, code string }{
-		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"http://fixture.example","model":"offline","api_key":"fixture"}`, "invalid_provider_url"},
-		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"https://unknown.example","model":"offline","api_key":"fixture"}`, "provider_host_not_allowed"},
+		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"ftp://fixture.example","model":"offline","api_key":"fixture"}`, "invalid_provider_url"},
+		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"https://[::1]:8080","model":"offline","api_key":"fixture"}`, "provider_host_not_allowed"},
 		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"https://fixture.example","model":"offline"}`, "provider_api_key_required"},
 	} {
 		got := req("POST", "/api/providers", check.body, ck1, 400).Body.String()

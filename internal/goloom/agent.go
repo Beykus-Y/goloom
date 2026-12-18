@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -25,6 +26,9 @@ type toolCall struct {
 	} `json:"function"`
 }
 type completionMessage struct {
+	// Some thinking-mode providers require this opaque field on tool follow-ups.
+	// It stays inside the same provider turn, outside SSE, the database and workers.
+	Reasoning  string     `json:"reasoning_content,omitempty"`
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
@@ -70,15 +74,48 @@ func (a *App) specs() []toolSpec {
 	return tools
 }
 
-type streamEvent struct{ w http.ResponseWriter }
+type streamEvent struct {
+	w  http.ResponseWriter
+	mu *sync.Mutex
+}
+
+func newStream(w http.ResponseWriter) streamEvent { return streamEvent{w, &sync.Mutex{}} }
+
+// Relay workers may be idle while waiting for a Dot to claim the task.
+func (s streamEvent) heartbeat(ctx context.Context, cancel context.CancelFunc) func() {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if s.send("ping", struct{}{}) != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(stop); <-done }
+}
 
 func (s streamEvent) send(name string, v any) error {
 	raw, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	c := http.NewResponseController(s.w)
 	_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	defer c.SetWriteDeadline(time.Time{})
 	if _, e = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, raw); e != nil {
 		return e
 	}
@@ -92,6 +129,8 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	var in struct {
 		Content    string `json:"content"`
 		ProviderID string `json:"provider_id"`
+		PulseID    string `json:"pulse_provider_id"`
+		PulseModel string `json:"pulse_model"`
 		Model      string `json:"model"`
 	}
 	if !decode(w, r, &in) {
@@ -115,9 +154,9 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	defer a.chatRuns.Delete(c)
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-	initial, e := a.lookupProvider(ctx, u, in.ProviderID)
+	lookup, finishLookup := context.WithTimeout(r.Context(), 10*time.Second)
+	initial, e := a.lookupProvider(lookup, u, in.ProviderID)
+	finishLookup()
 	if e != nil {
 		fail(w, 404, "Provider not found")
 		return
@@ -129,6 +168,36 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	if initial.shared && in.Model != "" && in.Model != initial.model {
 		fail(w, 400, "A shared provider uses the model selected by its owner")
 		return
+	}
+	timeout := 2 * time.Minute
+	if initial.kind == pulseKind || in.PulseID != "" {
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	options := agentOptions{}
+	if initial.kind == pulseKind {
+		model := in.Model
+		if model == "" {
+			model = initial.model
+		}
+		options.session = a.pulseSession(u.ID, c, initial.id, initial.revision, model, "direct")
+	}
+	if in.PulseID != "" {
+		p, e := a.ownedPulse(ctx, u, in.PulseID)
+		if e != nil || initial.kind == pulseKind {
+			fail(w, 400, "Pulse Relay is unavailable")
+			return
+		}
+		model := strings.TrimSpace(in.PulseModel)
+		if model == "" {
+			model = p.model
+		}
+		if !modelSyntax.MatchString(model) {
+			fail(w, 400, "Invalid provider name or model")
+			return
+		}
+		options.team = &pulseTeam{relay: p, model: model}
 	}
 	authorize := func(ctx context.Context) (string, string, string, string, error) {
 		p, e := a.lookupProvider(ctx, u, in.ProviderID)
@@ -165,12 +234,15 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
-	s := streamEvent{w}
+	s := newStream(w)
+	if options.team != nil || options.session != "" {
+		defer s.heartbeat(ctx, cancel)()
+	}
 	if s.send("status", map[string]string{"name": "provider", "state": "running"}) != nil {
 		return
 	}
 	artifacts := []fileEntry{}
-	answer, e := a.runAgent(ctx, s, authorize, u, c, history, &artifacts)
+	answer, e := a.runAgent(ctx, s, authorize, u, c, history, options, &artifacts)
 	if e != nil {
 		_ = s.send("error", map[string]string{"error": e.Error()})
 		return
@@ -225,15 +297,24 @@ func (a *App) buildHistory(ctx context.Context, owner, chat string) ([]completio
 
 type authorizeProvider func(context.Context) (string, string, string, string, error)
 
-func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizeProvider, u user, chat string, history []completionMessage, artifacts ...*[]fileEntry) (string, error) {
+type agentOptions struct {
+	team    *pulseTeam
+	session string
+}
+
+func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizeProvider, u user, chat string, history []completionMessage, options agentOptions, artifacts ...*[]fileEntry) (string, error) {
 	var output strings.Builder
+	specs := a.specs()
+	if options.team != nil {
+		specs = append(specs, pulseSpec(options.team.model))
+	}
 	totalCalls := 0
 	for step := 0; step < 5; step++ {
 		url, key, model, kind, e := authorize(ctx)
 		if e != nil {
 			return "", e
 		}
-		m, e := a.complete(ctx, url, key, model, kind, history, func(delta string) error {
+		m, e := a.complete(ctx, url, key, model, kind, history, specs, options.session, func(delta string) error {
 			if len(delta)+output.Len() > 64<<10 {
 				return errors.New("Response too long")
 			}
@@ -253,8 +334,23 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 			return "", errors.New("Tool-call limit reached")
 		}
 		history = append(history, m)
-		for _, t := range m.Calls {
-			totalCalls++
+		totalCalls += len(m.Calls)
+		for i := 0; i < len(m.Calls); {
+			t := m.Calls[i]
+			if t.Function.Name == pulseTool && options.team != nil {
+				end := i + 1
+				for end < len(m.Calls) && m.Calls[end].Function.Name == pulseTool {
+					end++
+				}
+				results, err := a.pulseBatch(ctx, s, u, chat, options.team, m.Calls[i:end])
+				if err != nil {
+					return "", err
+				}
+				history = append(history, results...)
+				i = end
+				continue
+			}
+			i++
 			name := t.Function.Name
 			if len(name) > 48 {
 				name = "unknown_tool"
@@ -303,10 +399,13 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 	}
 	return "", errors.New("Tool-call limit reached")
 }
-func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, messages []completionMessage, delta func(string) error) (completionMessage, error) {
+func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, messages []completionMessage, specs []toolSpec, session string, delta func(string) error) (completionMessage, error) {
 	m := completionMessage{Role: "assistant"}
-	specs := a.specs()
-	requestBody := any(map[string]any{"model": model, "messages": messages, "tools": specs, "stream": true})
+	body := map[string]any{"model": model, "messages": messages, "stream": true}
+	if len(specs) > 0 {
+		body["tools"] = specs
+	}
+	var requestBody any = body
 	path := "/chat/completions"
 	if kind == anthropicKind {
 		payload, e := anthropicRequest(model, messages, specs)
@@ -332,8 +431,16 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	} else {
 		r.Header.Set("Authorization", "Bearer "+key)
 	}
-	p, e := a.client.Do(r)
+	client := *a.client
+	if kind == pulseKind {
+		r.Header.Set("X-Session-Id", session)
+		client.Timeout = pulseTimeout
+	}
+	p, e := client.Do(r)
 	if e != nil {
+		if errors.Is(e, errNonPublic) {
+			return m, errNonPublic
+		}
 		return m, errors.New("Could not connect to model provider")
 	}
 	defer p.Body.Close()
@@ -357,6 +464,7 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	}
 	if key != "" {
 		m.Content = strings.ReplaceAll(m.Content, key, "[redacted]")
+		m.Reasoning = strings.ReplaceAll(m.Reasoning, key, "[redacted]")
 		for _, c := range m.Calls {
 			if strings.Contains(c.ID, key) || strings.Contains(c.Function.Name, key) || strings.Contains(c.Function.Args, key) {
 				return completionMessage{}, errors.New("Provider response contained a credential")
@@ -417,6 +525,7 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 	scan := bufio.NewScanner(io.LimitReader(body, 4<<20))
 	scan.Buffer(make([]byte, 8192), 256<<10)
 	calls := map[int]toolCall{}
+	var reasoning strings.Builder
 	finished := false
 	lineCount := 0
 	for scan.Scan() {
@@ -438,15 +547,30 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 			Choices []struct {
 				Finish string `json:"finish_reason"`
 				Delta  struct {
-					Text  string `json:"content"`
-					Calls []struct {
+					Reasoning string `json:"reasoning_content"`
+					Text      string `json:"content"`
+					Calls     []struct {
 						Index int `json:"index"`
 						toolCall
 					} `json:"tool_calls"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
-		if json.Unmarshal([]byte(raw), &ev) != nil || len(ev.Error) > 0 && string(ev.Error) != "null" {
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			return m, errors.New("Provider returned an invalid completion event")
+		}
+		if len(ev.Error) > 0 && string(ev.Error) != "null" {
+			var detail struct{ Code string }
+			if json.Unmarshal(ev.Error, &detail) == nil {
+				switch detail.Code {
+				case "429":
+					return m, unavailable(429)
+				case "504":
+					return m, unavailable(504)
+				case "503":
+					return m, unavailable(503)
+				}
+			}
 			return m, errors.New("Provider returned an invalid completion event")
 		}
 		if len(ev.Choices) == 0 {
@@ -458,6 +582,12 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 		}
 		if d.Finish == "stop" || d.Finish == "tool_calls" {
 			finished = true
+		}
+		if d.Delta.Reasoning != "" {
+			if reasoning.Len()+len(d.Delta.Reasoning) > 512<<10 {
+				return m, errors.New("Response too long")
+			}
+			reasoning.WriteString(d.Delta.Reasoning)
 		}
 		if d.Delta.Text != "" {
 			m.Content += d.Delta.Text
@@ -489,6 +619,9 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 	}
 	if !finished || scan.Err() != nil {
 		return m, errors.New("Provider stream was interrupted")
+	}
+	if len(calls) > 0 {
+		m.Reasoning = reasoning.String()
 	}
 	seen := map[string]bool{}
 	for i := 0; i < len(calls); i++ {

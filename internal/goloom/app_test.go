@@ -32,7 +32,7 @@ func dummy(t *testing.T) *App {
 	if e != nil {
 		t.Fatal(e)
 	}
-	return &App{cfg: Config{Origin: "https://chat.test", work: dir, sessionKey: k, customHosts: hosts("allowed.example")}, gcm: g, workspace: root}
+	return &App{cfg: Config{Origin: "https://chat.test", work: dir, sessionKey: k}, gcm: g, workspace: root}
 }
 func TestJWTAndCookie(t *testing.T) {
 	a := dummy(t)
@@ -102,7 +102,7 @@ func TestEndpointAndPublicAddresses(t *testing.T) {
 	if u, e := a.endpoint("custom", "https://allowed.example/v1/"); e != nil || u != "https://allowed.example/v1" {
 		t.Fatal(u, e)
 	}
-	for _, u := range []string{"http://allowed.example", "https://allowed.example:443", "https://allowed.example@evil.example", "https://allowed.example/v1?foo=bar", "https://allowed.example/%2e%2e/example", "https://evil.example", "https://127.0.0.1"} {
+	for _, u := range []string{"ftp://allowed.example", "https://allowed.example:65536", "https://allowed.example@evil.example", "https://allowed.example/v1?foo=bar", "https://allowed.example/%2e%2e/example", "http://10.0.0.1:8000", "https://127.0.0.1"} {
 		if _, e := a.endpoint("custom", u); e == nil {
 			t.Fatal("unexpected approved endpoint", u)
 		}
@@ -185,9 +185,9 @@ func TestAgentWithRealHTTPAndTools(t *testing.T) {
 	defer stub.Close()
 	a.client = stub.Client()
 	rec := httptest.NewRecorder()
-	out, e := a.runAgent(context.Background(), streamEvent{rec}, func(context.Context) (string, string, string, string, error) {
+	out, e := a.runAgent(context.Background(), newStream(rec), func(context.Context) (string, string, string, string, error) {
 		return stub.URL + "/v1", "fixture", "local", "", nil
-	}, u, c, []completionMessage{{Role: "user", Content: "make a note"}})
+	}, u, c, []completionMessage{{Role: "user", Content: "make a note"}}, agentOptions{})
 	if e != nil || out != "Saved." || !strings.Contains(rec.Body.String(), "event: status") || !strings.Contains(rec.Body.String(), "event: delta") {
 		t.Fatal(out, e, rec.Body.String())
 	}

@@ -219,3 +219,14 @@ dialog::backdrop {background:#0b0f13a8}
 .approval-card .sandbox-output {max-height:115px;margin:6px 0}
 .sandbox-result {padding:5px 8px;border:1px solid var(--stroke);border-radius:7px;margin-top:8px}
 .sandbox-result summary {cursor:pointer;color:var(--muted)}
+
+#pulse-row {padding:2px 6px 6px}
+.pulse-controls,.pulse-progress {display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px}
+.pulse-controls label {color:var(--muted)}
+.pulse-controls :is(select,input) {font-size:13px;width:auto;max-width:100%;min-width:0;padding:5px 8px}
+.pulse-controls input {flex:1 1 175px}
+#pulse-hint {font-size:12px}
+.pulse-progress {margin:4px 0 10px}
+.pulse-progress span {border:1px solid var(--stroke);border-radius:8px;overflow-wrap:anywhere;padding:5px 9px}
+.pulse-progress [data-state=running] {color:var(--accent)}
+.pulse-progress [data-state=failed] {color:var(--error)}

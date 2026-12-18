@@ -422,3 +422,87 @@ test('streamed sandbox code stays inert and requires one explicit chat-scoped de
     assert.equal(q('.sandbox-result img'),null);
   } finally { if (typeof window.close==='function') window.close(); }
 });
+
+test('Pulse Relay setup, opt-in delegation, worker events and direct chat', async()=>{
+  let refills=0;
+  const models=[{id:'ds',kind:'deepseek',name:'DeepSeek',model:'coordinator'}];
+  const requests=[];
+  const {window,q,all}=browserFixture(async(path,opt)=>{
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json(users[2]);
+    if (path==='/api/chats') return json([{id:'active',title:'Team'}]);
+    if (path==='/api/providers' && opt.method==='POST') {
+      const provider=JSON.parse(opt.body);
+      assert.equal(provider.api_key,'test-key');
+      assert.equal(provider.base_url,'https://relay.example:8443');
+      assert.equal(provider.kind,'pulse_relay');
+      delete provider.api_key;
+      models.push({...provider,id:'relay',has_key:true});
+      return json(models[1],201);
+    }
+    if (path==='/api/providers') return json(models);
+    if (path==='/api/providers/relay/pulse/replenish') {
+      assert.equal(opt.method,'POST');
+      assert.deepEqual(JSON.parse(opt.body),{confirm:true});
+      refills++;
+      return json({requested:1});
+    }
+    if (path==='/api/providers/relay/pulse') return json({models:['gpt-6.2-sol-max'],subscriptions:1,warm:2,active_sessions:1});
+    if (path==='/api/chats/active/files') return json([]);
+    if (path==='/api/chats/active/messages') {
+      if (opt.method==='GET') return json([]);
+      requests.push(JSON.parse(opt.body));
+      const events=[
+        ['pulse',{id:'a',agent:'audit',state:'running',model:'test'}],
+        ['pulse',{id:'a',agent:'audit',state:'done',model:'test'}],
+        ['delta',{content:'Answer'}],['done',{}],
+      ];
+      return new Response(events.map(([type,data])=>'event: '+type+'\ndata: '+JSON.stringify(data)+'\n\n').join(''),{headers:{'content-type':'text/event-stream'}});
+    }
+    throw new Error('Unexpected request '+path);
+  },'https://workspace.example/chat/active');
+  try {
+    window.eval(await buildClient());
+    await waitFor(()=>q('#send')&&!q('#send').disabled);
+    assert.ok(q('#pulse-row').hidden);
+    q('#settings').click();
+    const form=await waitFor(()=>q('.settings-form'));
+    const choose=(field,value)=>{field.value=value;field.dispatchEvent(new window.Event('change'));};
+    choose(form.elements.kind,'pulse_relay');
+    assert.equal(form.elements.model.value,'gpt-6.2-astra-ultra');
+    form.elements.base_url.value='http://relay.example:8181';
+    form.elements.base_url.dispatchEvent(new window.Event('input'));
+    assert.match(q('#base-hint').textContent,/без шифрования/);
+    form.elements.base_url.value='https://relay.example:8443';
+    form.elements.api_key.value='test-key';
+    form.requestSubmit();
+    const check=await waitFor(()=>all('.settings-item button').find(b=>b.textContent==='Проверить Pulse'));
+    check.click();
+    await waitFor(()=>q('.settings-item [role=status]')?.textContent.includes('Свободно — 2'));
+    const refill=all('.settings-item button').find(b=>b.textContent==='Пополнить пул');
+    window.confirm=()=>false;
+    refill.click();
+    assert.equal(refills,0);
+    window.confirm=()=>true;
+    refill.click();
+    await waitFor(()=>q('.settings-item [role=status]')?.textContent.includes('Запрошено исполнителей — 1'));
+    assert.equal(refills,1);
+    assert.ok(q('#pulse-models option[value="gpt-6.2-sol-max"]'));
+    window.history.back();
+    await waitFor(()=>window.location.pathname==='/chat/active'&&!q('#send').disabled);
+    assert.equal(q('#pulse-provider').value,'');
+    choose(q('#pulse-provider'),'relay');
+    q('#pulse-model').value='gpt-6.2-sol-max';
+    q('#prompt').value='Review';
+    q('.composer').requestSubmit();
+    await waitFor(()=>q('.pulse-progress [data-state=done]'));
+    assert.equal(all('.pulse-progress span').length,1);
+    assert.deepEqual(requests[0],{content:'Review',provider_id:'ds',model:'coordinator',pulse_provider_id:'relay',pulse_model:'gpt-6.2-sol-max'});
+    choose(q('#provider'),'relay');
+    assert.ok(q('#pulse-row').hidden);
+    q('#prompt').value='Direct';
+    q('.composer').requestSubmit();
+    await waitFor(()=>requests.length===2);
+    assert.deepEqual(requests[1],{content:'Direct',provider_id:'relay',model:'gpt-6.2-astra-ultra'});
+  } finally {if (typeof window.close==='function') window.close();}
+});

@@ -8,12 +8,17 @@ const HTTP = {
   503:'Сервис временно недоступен. Попробуйте позже.',
 };
 const TEXT = {
+  'Pulse Relay authorization changed':'Доступ к Pulse Relay изменился. Проверьте настройки провайдера.',
+  'Pulse Relay did not return a text result':'Субагент не вернул текстовый ответ.',
+  'Pulse Relay pool unavailable':'Не удалось пополнить пул. Проверьте подписку Dot на pulse.ready и настройки Relay.',
+  'Pulse Relay catalog unavailable':'Не удалось получить модели Pulse Relay. Проверьте адрес и API-ключ.',
+  'Pulse Relay is unavailable':'Выберите свой Pulse Relay и другую основную модель.',
+  'Non-public destination denied':'Адрес провайдера ведёт в локальную или служебную сеть.',
   'API key is required':'Введите API-ключ.',
   'Invalid API key':'Не удалось принять API-ключ. Проверьте его формат.',
   'Invalid provider name or model':'Проверьте название провайдера и идентификатор модели.',
   'Invalid message, provider, or model':'Проверьте сообщение, провайдера и идентификатор модели.',
   'Provider endpoint is no longer approved':'Этот адрес провайдера больше не разрешён. Выберите другой.',
-  'Custom provider must use an administrator-approved HTTPS origin and a clean base path':'Для своего провайдера укажите разрешённый администратором HTTPS-адрес API без параметров.',
   'Supply a new key when changing endpoint':'При смене адреса провайдера нужно ввести новый ключ.',
   'Provider not found':'Провайдер или доступ к нему больше недоступны. Выберите другого.',
   'Provider limit reached':'Достигнут лимит провайдеров.',
@@ -61,6 +66,7 @@ const PROVIDER = {
   402:'На стороне провайдера закончились средства или недоступен выбранный тариф.',
   403:'Ключ не даёт доступа к выбранной модели. Проверьте модель и разрешения ключа.',
   404:'Провайдер не нашёл модель или адрес API. Проверьте идентификатор модели и базовый URL.',
+  504:'Время ожидания ответа истекло. Для Pulse Relay проверьте подписку Dot и доступность исполнителей.',
   408:'Провайдер не ответил вовремя. Повторите запрос позже.',
   422:'Модель не приняла параметры запроса. Проверьте совместимость модели с потоковыми ответами и инструментами.',
   429:'Провайдер ограничил частоту запросов или исчерпал квоту. Проверьте лимиты и попробуйте позже.',
@@ -83,21 +89,17 @@ export function providerError(payload) {
   return (Object.hasOwn(PROVIDER_TEXT,raw)?PROVIDER_TEXT[raw]:undefined) ?? (Object.hasOwn(TEXT,raw)?TEXT[raw]:undefined) ?? 'Не удалось получить ответ от модели. Проверьте провайдера и попробуйте снова.';
 }
 const CODES = {
-  invalid_provider_url:'Укажите HTTPS-адрес API без отдельного порта, логина, пароля и параметров.',
-  provider_host_not_allowed:'Провайдер расположен на неразрешённом домене. Обратитесь к администратору GoLoom или выберите другой адрес.',
+  invalid_provider_url:'Проверьте адрес HTTP(S) и порт от 1 до 65535. Уберите логин, пароль, параметры и фрагмент.',
+  provider_host_not_allowed:'Укажите публичный домен или IP. Локальные и служебные адреса недоступны.',
   invalid_provider_api_key:'API-ключ содержит недопустимые символы или превышает ограничение длины.',
   invalid_provider_kind:'Выберите поддерживаемый тип провайдера.',
   provider_api_key_required:'Введите API-ключ для выбранного провайдера.',
 };
 export function errorText(error,fallback='Не удалось выполнить действие. Попробуйте ещё раз.') {
-  if (Object.hasOwn(CODES,error?.code)) return CODES[error.code];
   const raw = typeof error?.message === 'string' ? error.message : '';
-  if (error?.code==='provider_host_not_allowed') {
-    if (raw.includes('CUSTOM_PROVIDER_HOSTS')) return 'Домен не разрешён. Добавьте его в CUSTOM_PROVIDER_HOSTS или попросите администратора разрешить публичные HTTPS-адреса.';
-    if (raw.includes('public DNS hostname')) return 'Укажите публичное DNS-имя: IP-адреса и локальные имена недоступны.';
-  }
   if (error?.code==='provider_api_key_required' && raw.includes('changing provider')) return 'При смене типа провайдера или адреса введите API-ключ заново.';
 
+  if (Object.hasOwn(CODES,error?.code)) return CODES[error.code];
   if (Object.hasOwn(TEXT,raw)) return TEXT[raw];
   if (error?.status) return HTTP[error.status] ?? fallback;
   if (error?.name === 'TypeError') return 'Не удалось связаться с GoLoom. Проверьте подключение и попробуйте снова.';

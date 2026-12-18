@@ -26,7 +26,7 @@ type grant struct {
 const activeGrantSQL = `g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp()) AND g.provider_revision=p.config_revision AND o.role='owner' AND NOT o.blocked AND NOT target.blocked AND p.user_id=g.owner_id`
 
 func providerShareable(kind, endpoint, credential string) bool {
-	if kind == "alibaba" || credential == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(credential)), "sk-sp-") {
+	if kind == pulseKind || kind == "alibaba" || credential == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(credential)), "sk-sp-") {
 		return false
 	}
 	u, e := url.Parse(endpoint)

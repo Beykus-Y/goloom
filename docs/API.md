@@ -15,12 +15,21 @@ All browser traffic is same-origin. Mutations require the matching Origin and `X
 - POST /api/chats/{id}/sandbox: explicit user action; JSON `{tool:"python_exec"|"bash_exec",source}`, returns `{stdout,exit_code,truncated}`. An operator-configured local broker is required; otherwise 503. It is not callable by the model.
 - POST /api/chats/{id}/web-fetch: explicit user action with JSON `{url,name}`, where `name` is a new `.md` file. Saves the untrusted extracted content into the current workspace. Disabled unless the VPS operator configures `WEB_FETCH_HOSTS` (comma-separated public HTTPS hostnames). No authentication or redirects are forwarded; only the explicitly submitted URL is fetched.
 
+## Pulse Relay
+
+Add a private provider with `kind: "pulse_relay"`, a public relay origin or its `/v1` base, the relay API key and a model such as `gpt-6.2-astra-ultra`. See [setup and testing](PULSE.md).
+
+- `GET /api/providers/{id}/pulse` returns `{models,subscriptions?,warm?,active_sessions?}`. A successful catalog request does not guarantee a connected worker. The counts come from the relay as a whole.
+- `POST /api/providers/{id}/pulse/replenish` with `{"confirm":true}` asks the relay to fill its configured pool. Returns `{requested}`, the number of new requests, which may be zero. Both routes require an owned Pulse provider.
+- `POST /api/chats/{id}/messages` accepts optional `pulse_provider_id` and `pulse_model` alongside the primary provider. With a relay selected, the coordinator can call `pulse_delegate` with string arguments `agent` and `task`. Omitting the worker model uses the relay provider's saved model. Selecting Pulse as the primary provider starts a direct chat and excludes delegation.
+- Pulse turns additionally emit SSE `ping` with `{}` every 15 seconds and delegated calls emit `pulse` with `{id,agent,model,state}`. States are `running`, `done` and `failed`. Failures include a sanitized `error`. Only the coordinator receives worker results. Session identifiers and provider credentials are server-controlled.
+
 ## Administration
 
 - GET /api/version → `{version,commit}`. The running commit is stamped at build time; unversioned builds report `unknown`.
 - GET /api/admin/users lists accounts. PATCH /api/admin/users/{id} sets `blocked` or `role`, and POST /api/admin/users/{id}/reset-sessions invalidates all existing sessions without resetting the password. Admins can manage regular accounts; only the owner can assign roles or manage admins. The single owner cannot be blocked or demoted through this API.
 - GET/POST /api/admin/invites lists or creates invites; DELETE /api/admin/invites/{id} revokes one. Raw codes are returned only at creation; the list identifies registration history without exposing reusable codes.
-- GET/POST /api/admin/grants lists or creates access to an owned provider. DELETE /api/admin/grants/{id} stops future requests with that grant. Guests select the grant's provider entry in chat and use its configured model, not the underlying writable provider ID. In-flight upstream requests cannot be recalled. Alibaba Token Plan grants are not supported.
+- GET/POST /api/admin/grants lists or creates access to an owned provider. DELETE /api/admin/grants/{id} stops future requests with that grant. Guests select the grant's provider entry in chat and use its configured model, not the underlying writable provider ID. In-flight upstream requests cannot be recalled. Alibaba and Pulse Relay grants are not supported.
 - GET /api/admin/update returns read-only status. POST /api/admin/update/check queues a check; POST /api/admin/update/apply queues an update (owner only). Accepted jobs return 202. Responses include `{enabled,current_commit,remote_commit,update_available,state,log,updated_at}`. Poll the GET endpoint during queued/checking/updating. A host runner must be installed; the API does not run shell commands or receive Docker access.
 
 ## Optional GitHub integration

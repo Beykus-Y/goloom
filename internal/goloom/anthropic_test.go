@@ -35,23 +35,23 @@ func TestAnthropicAndAlibabaEndpoints(t *testing.T) {
 			t.Fatal("normalization is not stable", repeat, e)
 		}
 	}
-	for _, raw := range []string{"http://allowed.example/v1", "https://allowed.example:/v1", "https://user@allowed.example/v1", "https://allowed.example/v1#x", "https://allowed.example/..", "https://allowed.example/dir%5Cpath", "https:///v1"} {
+	for _, raw := range []string{"file://allowed.example/v1", "https://allowed.example:/v1", "https://user@allowed.example/v1", "https://allowed.example/v1#x", "https://allowed.example/..", "https://allowed.example/dir%5Cpath", "https:///v1"} {
 		_, e := a.endpoint(anthropicKind, raw)
 		providerError(t, e, "invalid_provider_url")
 	}
-	for _, raw := range []string{"https://unapproved.example/v1", "https://localhost/v1", "https://127.0.0.1/v1"} {
+	for _, raw := range []string{"http://127.0.0.1:8000", "https://localhost/v1", "https://127.0.0.1/v1"} {
 		_, e := a.endpoint(anthropicKind, raw)
 		providerError(t, e, "provider_host_not_allowed")
 	}
-	a.cfg.allowAnyProviderURL = true
 	for _, kind := range []string{"custom", anthropicKind} {
 		if _, e := a.endpoint(kind, "https://unapproved.example/v1"); e != nil {
 			t.Fatal(e)
 		}
 		_, e := a.endpoint(kind, "https://169.254.169.254/v1")
 		providerError(t, e, "provider_host_not_allowed")
-		_, e = a.endpoint(kind, "http://unapproved.example/v1")
-		providerError(t, e, "invalid_provider_url")
+		if _, e = a.endpoint(kind, "http://unapproved.example:1234/v1"); e != nil {
+			t.Fatal(e)
+		}
 	}
 	tr := newPublicClient().Transport.(*http.Transport)
 	for _, host := range []string{"127.0.0.1:443", "169.254.169.254:443", "[::1]:443", "100.64.0.1:443"} {
@@ -135,9 +135,9 @@ func TestAnthropicRealHTTPBoundedToolRoundtrip(t *testing.T) {
 	defer stub.Close()
 	a.client = stub.Client()
 	rec := httptest.NewRecorder()
-	out, e := a.runAgent(context.Background(), streamEvent{rec}, func(context.Context) (string, string, string, string, error) {
+	out, e := a.runAgent(context.Background(), newStream(rec), func(context.Context) (string, string, string, string, error) {
 		return stub.URL + "/v1", key, "claude-fixture", anthropicKind, nil
-	}, u, c, []completionMessage{{Role: "system", Content: "system separate"}, {Role: "user", Content: "save and list a note"}})
+	}, u, c, []completionMessage{{Role: "system", Content: "system separate"}, {Role: "user", Content: "save and list a note"}}, agentOptions{})
 	if e != nil || out != "Saved. [redacted] hidden." || requests.Load() != 2 || strings.Contains(rec.Body.String(), key) {
 		t.Fatal(out, e, rec.Body.String())
 	}

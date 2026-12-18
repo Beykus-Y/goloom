@@ -32,21 +32,36 @@ func publicIP(ip netip.Addr) bool {
 	}
 	return true
 }
+
+var errNonPublic = errors.New("Non-public destination denied")
+
+// Reject the whole answer before dialing a literal IP. A second DNS lookup
+// by the transport would allow a hostname to change its answer in between.
+func checkDestination(ips []netip.Addr) error {
+	if len(ips) == 0 {
+		return errors.New("DNS lookup failed")
+	}
+	for _, ip := range ips {
+		if !publicIP(ip) || ip.Zone() != "" {
+			return errNonPublic
+		}
+	}
+	return nil
+}
+
 func newPublicClient() *http.Client {
 	t := &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 16, MaxIdleConnsPerHost: 2, MaxConnsPerHost: 8, IdleConnTimeout: 45 * time.Second, TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 15 * time.Second, DisableCompression: true}
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		h, p, e := net.SplitHostPort(addr)
-		if e != nil || p != "443" {
-			return nil, errors.New("TLS on port 443 required")
+		if e != nil {
+			return nil, e
 		}
 		ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", h)
 		if e != nil || len(ips) == 0 {
 			return nil, errors.New("DNS lookup failed")
 		}
-		for _, ip := range ips {
-			if !publicIP(ip) {
-				return nil, errors.New("Non-public destination denied")
-			}
+		if e := checkDestination(ips); e != nil {
+			return nil, e
 		}
 		d := net.Dialer{Timeout: 4 * time.Second, KeepAlive: 25 * time.Second}
 		for _, ip := range ips {

@@ -9,10 +9,12 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/net/idna"
 )
 
 type chat struct {
@@ -318,19 +320,29 @@ func (a *App) endpoint(kind, raw string) (string, error) {
 		if a.cfg.alibabaURL == "" {
 			return defaults[kind], nil
 		}
-		return a.approvedEndpoint(a.cfg.alibabaURL, kind)
+		return approvedEndpoint(a.cfg.alibabaURL)
 	}
 	if fixed, ok := defaults[kind]; ok {
 		return fixed, nil
 	}
 	switch kind {
+	case pulseKind:
+		normalized, err := approvedEndpoint(raw)
+		if err != nil {
+			return "", err
+		}
+		normalized = strings.TrimSuffix(normalized, "/chat/completions")
+		if !strings.HasSuffix(normalized, "/v1") {
+			normalized += "/v1"
+		}
+		return normalized, nil
 	case "custom":
-		return a.approvedEndpoint(raw, kind)
+		return approvedEndpoint(raw)
 	case anthropicKind:
 		if strings.TrimSpace(raw) == "" {
 			return anthropicOfficial, nil
 		}
-		normalized, e := a.approvedEndpoint(raw, kind)
+		normalized, e := approvedEndpoint(raw)
 		if e != nil {
 			return "", e
 		}
@@ -356,24 +368,57 @@ func knownTokenPlanHost(host string) bool {
 		return false
 	}
 }
-func (a *App) approvedEndpoint(raw string, kind string) (string, error) {
-	u, e := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
-	if e != nil || len(raw) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.Port() != "" || !strings.EqualFold(u.Host, u.Hostname()) || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") || strings.ContainsAny(u.Path, "\\\x00\r\n\t") {
-		return "", &providerConfigError{"invalid_provider_url", "Enter a valid HTTPS base URL without a port, credentials, query, or fragment"}
+func approvedEndpoint(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	invalid := &providerConfigError{"invalid_provider_url", "Enter an HTTP(S) base URL with a valid host and port, without credentials, query or fragment"}
+	local := &providerConfigError{"provider_host_not_allowed", "Local and non-public destinations are not allowed"}
+	if err != nil || len(raw) > 512 || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.Opaque != "" || u.User != nil || strings.ContainsAny(raw, "?#") || u.RawPath != "" || strings.ContainsAny(u.Path, "\\\x00\r\n\t") || strings.HasSuffix(u.Host, ":") {
+		return "", invalid
 	}
-	host := strings.ToLower(u.Hostname())
-	if _, e := netip.ParseAddr(host); e == nil {
-		return "", &providerConfigError{"provider_host_not_allowed", "Provider must use a public DNS hostname, not an IP literal"}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return "", invalid
+		}
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || !strings.Contains(host, ".") {
-		return "", &providerConfigError{"provider_host_not_allowed", "Provider must use a public DNS hostname"}
+	if port := u.Port(); port != "" {
+		if n, e := strconv.ParseUint(port, 10, 16); e != nil || n == 0 {
+			return "", invalid
+		}
 	}
-	unrestricted := a.cfg.allowAnyProviderURL && (kind == "custom" || kind == anthropicKind)
-	if !unrestricted && !a.cfg.customHosts[host] && !(kind == "alibaba" && knownTokenPlanHost(host)) && !(kind == anthropicKind && host == "api.anthropic.com") {
-		return "", &providerConfigError{"provider_host_not_allowed", "Provider hostname is not on the server allowlist (CUSTOM_PROVIDER_HOSTS)"}
+	host := u.Hostname()
+	if ip, e := netip.ParseAddr(host); e == nil {
+		if ip.Zone() != "" || !publicIP(ip) {
+			return "", local
+		}
+		if ip.Is4() && strings.HasPrefix(u.Host, "[") {
+			return "", invalid
+		}
+	} else {
+		if strings.ContainsAny(u.Host, "[]%") {
+			return "", invalid
+		}
+		name, e := idna.Lookup.ToASCII(host)
+		if e != nil {
+			return "", invalid
+		}
+		name = strings.TrimSuffix(strings.ToLower(name), ".")
+		if !strings.Contains(name, ".") || name == "localhost.localdomain" || strings.HasSuffix(name, ".localhost") || strings.HasSuffix(name, ".local") || strings.Trim(name, "0123456789.") == "" {
+			return "", local
+		}
+		if len(name) > 253 {
+			return "", invalid
+		}
+		for _, label := range strings.Split(name, ".") {
+			if len(label) == 0 || len(label) > 63 {
+				return "", invalid
+			}
+		}
 	}
+	u.Path = strings.TrimRight(u.Path, "/")
 	return u.String(), nil
 }
+
 func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 	var v providerInput
 	if !decode(w, r, &v) {

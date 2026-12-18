@@ -26,16 +26,14 @@ type Config struct {
 	registration                bool
 	encKey, sessionKey          []byte
 	work, web, skills           string
-	customHosts, webHosts       map[string]bool
+	webHosts                    map[string]bool
 	sandboxSocket, sandboxToken string
 	gitRepos                    map[string]bool
 	ownerEmail, alibabaURL      string
-	allowAnyProviderURL         bool
 }
 
 func LoadConfig() (Config, error) {
-	c := Config{Origin: os.Getenv("PUBLIC_ORIGIN"), insecure: os.Getenv("INSECURE_LOCAL_COOKIE") == "true", registration: os.Getenv("ALLOW_REGISTRATION") == "true", work: "workspaces", web: "web/dist", skills: "skills", customHosts: hosts(os.Getenv("CUSTOM_PROVIDER_HOSTS")), webHosts: hosts(os.Getenv("WEB_FETCH_HOSTS"))}
-	c.allowAnyProviderURL = os.Getenv("GOLOOM_ALLOW_ANY_PROVIDER_URL") == "true"
+	c := Config{Origin: os.Getenv("PUBLIC_ORIGIN"), insecure: os.Getenv("INSECURE_LOCAL_COOKIE") == "true", registration: os.Getenv("ALLOW_REGISTRATION") == "true", work: "workspaces", web: "web/dist", skills: "skills", webHosts: hosts(os.Getenv("WEB_FETCH_HOSTS"))}
 	c.ownerEmail = strings.ToLower(strings.TrimSpace(os.Getenv("GOLOOM_OWNER_EMAIL")))
 	if c.ownerEmail != "" {
 		if addr, e := mail.ParseAddress(c.ownerEmail); e != nil || addr.Address != c.ownerEmail || len(c.ownerEmail) > 254 {
@@ -202,6 +200,8 @@ func (a *App) Handler() http.Handler {
 	m.Handle("POST /api/chats/{chat}/messages", a.auth(a.stream))
 	m.Handle("GET /api/providers", a.auth(a.providers))
 	m.Handle("POST /api/providers", a.auth(a.saveProvider))
+	m.Handle("GET /api/providers/{id}/pulse", a.auth(a.pulseControl))
+	m.Handle("POST /api/providers/{id}/pulse/replenish", a.auth(a.pulseControl))
 	m.Handle("PUT /api/providers/{id}", a.auth(a.saveProvider))
 	m.Handle("DELETE /api/providers/{id}", a.auth(a.deleteProvider))
 	m.Handle("GET /api/settings", a.auth(a.settings))

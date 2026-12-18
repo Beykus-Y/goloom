@@ -1,0 +1,33 @@
+# Standalone project, with its own secrets and persistent volume.
+name: goloom-pulse
+services:
+  pulse-relay:
+    build:
+      context: "https://github.com/blankTwo/pulse-relay-mcp.git#cecd385f57ff62723d50c22571be9cc97f1a90d8"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      PUBLIC_URL: ${PULSE_PUBLIC_URL:?Run scripts/init-pulse.sh first}
+      API_KEY: ${PULSE_API_KEY:?Missing Pulse API key}
+      OWNER_CODE: ${PULSE_OWNER_CODE:?Missing Pulse owner code}
+      EVENT_KEY: ${PULSE_EVENT_KEY:?Missing Pulse event key}
+      WARM_POOL_SIZE: ${PULSE_WARM_POOL_SIZE:-1}
+      WARM_POOL_MODEL: ${PULSE_WARM_POOL_MODEL:-gpt-6.2-astra}
+      WARM_POOL_EFFORT: ${PULSE_WARM_POOL_EFFORT:-ultra}
+      WARM_POOL_TARGETS: ${PULSE_WARM_POOL_TARGETS:-}
+      MAX_CONCURRENT_TASKS: ${PULSE_MAX_CONCURRENT_TASKS:-6}
+    ports:
+      - "127.0.0.1:${PULSE_PORT:-18799}:8787"
+    volumes:
+      - pulse-data:/app/data
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  pulse-data:

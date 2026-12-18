@@ -1,0 +1,61 @@
+// Run from the GoLoom root with Node 24 and a pinned Pulse Relay checkout.
+// The HTTP server, model routing, scheduler and SQLite are real. No Dot is contacted.
+import {spawn} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {once} from 'node:events';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import assert from 'node:assert/strict';
+
+if (!process.argv[2]) throw new Error('Pass the Pulse Relay checkout directory');
+const source = name => import(pathToFileURL(resolve(process.argv[2],'src',name+'.js')));
+const {loadConfig}=await source('config');
+const {openDatabase}=await source('db');
+const {createApp}=await source('app');
+const secret=()=>randomBytes(32).toString('base64url');
+const config=loadConfig({
+  PUBLIC_URL:'https://pulse.example.com',API_KEY:secret(),OWNER_CODE:secret(),
+  EVENT_KEY:secret(),WARM_POOL_SIZE:0,POLL_WAIT_MS:60000,CLAIM_TIMEOUT_MS:5000,
+});
+const db=openDatabase(':memory:');
+const app=createApp(db,config);
+const server=app.listen(0,'127.0.0.1');
+await once(server,'listening');
+const worker={openaiSession:'simulated',windowId:'test'};
+const spec={agentName:'pr_warm_test',executionModel:'gpt-6.2-astra',reasoningEffort:'ultra'};
+const serve=async()=>{
+  for (const prompt of ['first','followup']) {
+    const job=await app.scheduler.waitForWork(spec,worker);
+    assert.equal(job.action,'execute');
+    assert.equal(job.messages.at(-1).content,prompt);
+    app.scheduler.deliverWork({taskId:job.taskId,text:'received '+prompt},worker);
+  }
+  const direct={openaiSession:'simulated-direct',windowId:'direct'};
+  const job=await app.scheduler.waitForWork({...spec,agentName:'pr_warm_direct'},direct);
+  assert.equal(job.action,'execute');
+  assert.equal(job.messages.at(-1).content,'list files');
+  const reply=await app.scheduler.invokeClientTool({
+    taskId:job.taskId,requestId:'check-files',name:'file_list',args:{},
+  },direct);
+  assert.equal(reply.state,'completed');
+  assert.equal(JSON.parse(reply.result)[0].name,'check.txt');
+  app.scheduler.deliverWork({taskId:job.taskId,text:'found check.txt'},direct);
+};
+try {
+  const working=serve();
+  const child=spawn('go',['test','./internal/goloom','-count=1','-run','^TestLocalPulseProtocol$','-v'],{
+    stdio:'inherit',
+    env:{...process.env,GOLOOM_TEST_PULSE_PORT:String(server.address().port),GOLOOM_TEST_PULSE_KEY:config.API_KEY},
+  });
+  const result=once(child,'exit').then(([code])=>assert.equal(code,0));
+  await Promise.all([working,result]);
+  const counts=app.telemetry.snapshot().summaryByMode;
+  assert.equal(counts.warm_pool.completed,2);
+  assert.equal(counts.hot_session.completed,1);
+  console.log('Pulse Relay verified warm dispatch, same-session follow-up and a GoLoom tool round-trip.');
+} finally {
+  app.scheduler.close();
+  server.close();
+  server.closeAllConnections();
+  db.close();
+}

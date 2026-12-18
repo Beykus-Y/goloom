@@ -22,7 +22,8 @@ func accessFixture(t *testing.T) (context.Context, *pgxpool.Pool, Config) {
 	if os.Getenv("GOLOOM_POSTGRES_TEST") != "1" {
 		t.Skip("set GOLOOM_POSTGRES_TEST=1 with disposable PostgreSQL connection")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// The invite suite hashes several passwords under the race detector.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 	admin, e := pgxpool.New(ctx, "")
 	if e != nil {
@@ -48,7 +49,7 @@ func accessFixture(t *testing.T) (context.Context, *pgxpool.Pool, Config) {
 		t.Fatal(e)
 	}
 	t.Cleanup(db.Close)
-	cfg := Config{Origin: "https://chat.test", work: t.TempDir(), registration: true, encKey: []byte(strings.Repeat("x", 32)), sessionKey: []byte(strings.Repeat("y", 32)), customHosts: hosts("fixture.example")}
+	cfg := Config{Origin: "https://chat.test", work: t.TempDir(), registration: true, encKey: []byte(strings.Repeat("x", 32)), sessionKey: []byte(strings.Repeat("y", 32))}
 	return ctx, db, cfg
 }
 func apiAccess(t *testing.T, h http.Handler, method, path, body string, ck *http.Cookie, status int) *httptest.ResponseRecorder {
@@ -349,13 +350,13 @@ func TestAlibabaPlanEndpointApproval(t *testing.T) {
 	if u, e := a.endpoint("alibaba", "https://attacker.example/v1"); e != nil || u != defaults["alibaba"] {
 		t.Fatal(u, e)
 	}
-	for _, v := range []string{"http://allowed.example/v1", "https://unapproved.example/v1", "https://coding.dashscope.aliyuncs.com@127.0.0.1/v1", "https://allowed.example/v1?q=secret"} {
+	for _, v := range []string{"http://192.168.0.5/v1", "https://localhost/v1", "https://coding.dashscope.aliyuncs.com@127.0.0.1/v1", "https://allowed.example/v1?q=secret"} {
 		a.cfg.alibabaURL = v
 		if _, e := a.endpoint("alibaba", ""); e == nil {
 			t.Fatal("malformed override", v)
 		}
 	}
-	for _, v := range []string{"https://coding.dashscope.aliyuncs.com/v1", "https://allowed.example/v1"} {
+	for _, v := range []string{"https://coding.dashscope.aliyuncs.com/v1", "https://allowed.example/v1", "http://unapproved.example:8888/v1"} {
 		a.cfg.alibabaURL = v
 		if u, e := a.endpoint("alibaba", ""); e != nil || u != v {
 			t.Fatal(u, e)

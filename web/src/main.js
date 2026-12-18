@@ -120,6 +120,15 @@ function shell() {
           <div id="composer-files" class="composer-files" aria-label="Прикреплённые файлы" hidden></div>
           <input type="file" id="attachment-input" multiple hidden>
           <label class="sr-only" for="prompt">Сообщение</label><textarea id="prompt" name="message" rows="2" placeholder="Чем помочь?" required></textarea>
+          <div id="pulse-row" hidden>
+            <div class="pulse-controls">
+              <label for="pulse-provider">Субагенты</label>
+              <select id="pulse-provider"></select>
+              <input id="pulse-model" list="pulse-models" aria-label="Модель субагентов Pulse Relay" maxlength="200" autocomplete="off" hidden>
+            </div>
+            <small class="muted" id="pulse-hint" hidden>Модель может передавать задания и данные из чата выбранному Pulse Relay.</small>
+          </div>
+          <datalist id="pulse-models"></datalist>
           <div class="composer-bar">
             <button type="button" class="icon-button" id="attach" title="Прикрепить файл" aria-label="Прикрепить файл">${icon('attach',18)}</button>
             <label class="sr-only" for="provider">Провайдер</label><select id="provider" class="provider" aria-label="Провайдер"></select>
@@ -194,6 +203,8 @@ function shell() {
   q('#prompt').oninput = e => state.drafts.set(state.active ?? '', e.target.value);
   q('#model').oninput = e => state.models.set(q('#provider').value, e.target.value);
   q('#provider').onchange = providerDefaults;
+  q('#pulse-provider').onchange = pulseDefaults;
+  pulseModels();
 }
 
 function isAdmin() { return state.user?.role === 'owner' || state.user?.role === 'admin'; }
@@ -303,6 +314,44 @@ function renderChats() {
   }
   if (!state.chats.length) container.append(element('p','rail-empty','Чатов пока нет.'));
 }
+const pulseKind = 'pulse_relay';
+const defaultPulseModel = 'gpt-6.2-astra-ultra';
+
+function pulseModels(ids=[]) {
+  const list=q('#pulse-models');
+  const models=new Set([defaultPulseModel,'gpt-6.2-astra-high','gpt-6.2-sol-high','gpt-6.1-terra-ultra',...ids]);
+  list.replaceChildren(...Array.from(models,id=>new Option(id,id)));
+}
+function pulseDefaults() {
+  const p=state.providers.find(v=>v.kind===pulseKind && String(v.id)===q('#pulse-provider').value);
+  const model=q('#pulse-model');
+  model.hidden=q('#pulse-hint').hidden=!p;
+  model.value=p?.model || '';
+  model.placeholder=p?.model || defaultPulseModel;
+}
+function resetPulse() {
+  q('#pulse-provider').value='';
+  pulseDefaults();
+}
+function renderPulseEvent(output,data) {
+  const row=output.parentElement;
+  let panel=q('.pulse-progress',row);
+  if (!panel) {
+    panel=element('div','pulse-progress');
+    panel.setAttribute('role','status');
+    row.insertBefore(panel,output);
+  }
+  let item=Array.from(panel.children).find(v=>v.dataset.call===data.id);
+  if (!item) {
+    item=element('span');
+    item.dataset.call=data.id;
+    panel.append(item);
+  }
+  item.dataset.state=data.state;
+  const label={running:'в работе',done:'готово',failed:'ошибка'}[data.state] || 'ожидание';
+  item.textContent=data.agent+' · '+data.model+' · '+label;
+  if (data.state==='failed' && data.error) item.textContent+=' · '+providerError(data);
+}
 function providerDefaults() {
   const selected = q('#provider').value;
   const p = state.providers.find(provider => String(provider.id) === selected);
@@ -311,6 +360,15 @@ function providerDefaults() {
   model.readOnly = Boolean(p?.shared);
   model.title = p?.shared ? 'Модель задана владельцем провайдера' : '';
   model.placeholder = p?.model || 'Модель по умолчанию';
+  if (p?.kind===pulseKind) model.setAttribute('list','pulse-models');
+  else model.removeAttribute('list');
+  const workers=q('#pulse-provider');
+  workers.replaceChildren(new Option('Отключены',''));
+  for (const relay of state.providers.filter(v=>v.kind===pulseKind && !v.shared)) {
+    workers.add(new Option(relay.name,String(relay.id)));
+  }
+  q('#pulse-row').hidden=p?.kind===pulseKind || workers.options.length===1;
+  resetPulse();
   syncSend();
 }
 function renderProviders() {
@@ -372,6 +430,7 @@ async function openChat(id, {navigate=true,mode='push'}={}) {
   const epoch = state.epoch;
   const view = ++state.view;
   if (navigate) {setSection('chat'); syncURL(chatURL(id),mode);}
+  if (id!==state.active) resetPulse();
   state.active = id;
   state.loaded = false;
   drawer(false);
@@ -403,6 +462,7 @@ function createChat({mode='push',focus=true,clear=true}={}) {
   if (!state.user) return;
   if (state.uploading && focus) return;
   if (clear) state.drafts.delete('');
+  resetPulse();
   ++state.view; state.active=null; state.loaded=true;
   setSection('chat'); syncURL('/',mode);
   feedback(q('#status')); showError('');
@@ -594,6 +654,11 @@ async function send(event) {
   if (state.busy || state.uploading || !state.loaded) return;
   const prompt = q('#prompt'), provider_id = q('#provider').value, model = q('#model').readOnly ? '' : q('#model').value.trim(), content = prompt.value.trim();
   if (!content || !provider_id) return;
+  const request={content,provider_id,model};
+  if (!q('#pulse-row').hidden && q('#pulse-provider').value) {
+    request.pulse_provider_id=q('#pulse-provider').value;
+    request.pulse_model=q('#pulse-model').value.trim();
+  }
   if (new TextEncoder().encode(content).length > 24000) {showError('Сообщение превышает 24 000 байт в кодировке UTF-8.'); return;}
   const epoch = state.epoch;
   const controller = new AbortController();
@@ -622,7 +687,7 @@ async function send(event) {
     }
     run.phase = 'stream'; syncSend();
     if (state.active === id && state.view === view) feedback(q('#status'),'Подключаемся к модели…');
-    const streamRequest = api(chatPath(id) + '/messages',{method:'POST',signal:controller.signal,body:{content,provider_id,model},stream:true});
+    const streamRequest = api(chatPath(id) + '/messages',{method:'POST',signal:controller.signal,body:request,stream:true});
     dispatched = true;
     const stream = await streamRequest;
     const update = () => {
@@ -641,6 +706,10 @@ async function send(event) {
         status = '';
       }
       if (type === 'status') status = toolStatus(data);
+      if (type === 'pulse' && state.active===id && view===state.view && output?.isConnected) {
+        renderPulseEvent(output,data);
+        status='Субагенты Pulse Relay';
+      }
       if (type === 'sandbox_approval') sandboxRequest(id,data);
       if (type === 'sandbox_result') sandboxResult(id,data,output);
       if (type === 'workspace_files' && state.active===id && output?.isConnected) {
@@ -657,9 +726,15 @@ async function send(event) {
     failure = cancelled ? 'Генерация остановлена.' : errors(e);
     if (epoch === state.epoch && state.active === id && view === state.view && output?.isConnected) {
       output.innerHTML = md(answer);
-      if (!answer && !output.parentElement.querySelector('.sandbox-result,.message-files')) output.parentElement.remove();
+      if (!answer && !output.parentElement.querySelector('.sandbox-result,.message-files,.pulse-progress')) output.parentElement.remove();
     }
   } finally {
+    if (failure && output?.isConnected) {
+      for (const item of output.parentElement.querySelectorAll('.pulse-progress [data-state=running]')) {
+        item.dataset.state='failed';
+        item.textContent=item.textContent.replace(/в работе$/,cancelled?'ожидание остановлено':'связь прервана');
+      }
+    }
     if (frame) cancelAnimationFrame(frame);
     if (state.busy === run) state.busy = null;
     if (state.approvals.has(id)) {state.approvals.delete(id); if (state.active===id) renderApprovals();}
@@ -814,7 +889,7 @@ function settings({mode='push'}={}) {
   for (const tab of box.querySelectorAll('.tab')) tab.onclick = () => open(tab.dataset.tab);
   open('providers');
 }
-const providerTypes = {alibaba:'Alibaba Token Plan',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Совместимый с OpenAI',anthropic_compatible:'Совместимый с Anthropic'};
+const providerTypes = {pulse_relay:'Pulse Relay · Dots',alibaba:'Alibaba Token Plan',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Совместимый с OpenAI',anthropic_compatible:'Совместимый с Anthropic'};
 function providerSettings(box,preset=null,note='') {
   box.innerHTML = `<h3>Провайдеры моделей</h3><div class="settings-list"></div>
     <h3 id="provider-editor-title"></h3>
@@ -840,22 +915,40 @@ function providerSettings(box,preset=null,note='') {
   feedback(info,note);
   const updateBase = () => {
     const kind=form.elements.kind.value;
-    const custom=kind==='custom';
+    const pulse=kind===pulseKind;
+    const custom=kind==='custom' || pulse;
     const anthropic=kind==='anthropic_compatible';
     const field=form.elements.base_url;
     q('#base-row',box).hidden = !(custom || anthropic);
     field.required = custom;
-    field.placeholder = anthropic ? 'https://api.anthropic.com/v1' : 'https://api.example.com/v1';
-    q('#base-hint',box).textContent=anthropic?'Пустое поле использует официальный API Anthropic. Можно указать базовый адрес или полный адрес /v1/messages.':'Укажите разрешённый администратором HTTPS-адрес API.';
+    field.placeholder = anthropic ? 'https://api.anthropic.com/v1' : pulse ? 'https://pulse.example.com/v1' : 'https://api.example.com/v1';
+    if (pulse) form.elements.model.setAttribute('list','pulse-models');
+    else form.elements.model.removeAttribute('list');
+    const hint=q('#base-hint',box);
+    hint.textContent=pulse?'Укажите публичный адрес Relay и его API_KEY. Модель и уровень рассуждений задаются вместе, например gpt-6.2-astra-ultra.':
+      anthropic?'По умолчанию используется API Anthropic. Можно указать базовый адрес или полный адрес /v1/messages.':
+      'Публичный домен или IP, при необходимости с портом. Локальные адреса недоступны.';
+    if (/^http:\/\//i.test(field.value.trim())) hint.textContent+=' Внимание! HTTP передаёт ключ и переписку без шифрования.';
+
     let current=(field.value.trim() || (anthropic ? 'https://api.anthropic.com/v1' : '')).replace(/\/+$/,'');
     if (anthropic && current) {
       current=current.replace(/\/v1\/messages$/,'/v1');
       if (!current.endsWith('/v1')) current+='/v1';
     }
+    if (pulse && current) {
+      current=current.replace(/\/chat\/completions$/,'');
+      if (!current.endsWith('/v1')) current+='/v1';
+    }
     const previous=String(preset?.base_url ?? '').replace(/\/+$/,'');
     form.elements.api_key.required = !preset?.has_key || preset.kind!==kind || ((custom || anthropic) && current!==previous);
   };
-  form.elements.kind.onchange = updateBase;
+  form.elements.kind.onchange = () => {
+    if (form.elements.kind.value===pulseKind) {
+      if (!form.elements.model.value) form.elements.model.value=defaultPulseModel;
+      if (!form.elements.name.value) form.elements.name.value='Pulse Relay';
+    }
+    updateBase();
+  };
   form.elements.base_url.oninput = updateBase;
   updateBase();
   if (preset) q('.form-actions',box).append(button('Отменить редактирование',()=>providerSettings(box),'button quiet'));
@@ -863,13 +956,13 @@ function providerSettings(box,preset=null,note='') {
     event.preventDefault();
     let body = Object.fromEntries(new FormData(form));
     if (body.api_key === '') delete body.api_key;
-    if (body.kind !== 'custom' && body.kind !== 'anthropic_compatible') delete body.base_url;
+    if (body.kind !== 'custom' && body.kind !== 'anthropic_compatible' && body.kind!==pulseKind) delete body.base_url;
     if (body.base_url) {
       try {
         const url = new URL(body.base_url);
-        if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error();
+        if (!['https:','http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
       } catch {
-        feedback(info,'Укажите HTTPS-адрес API без логина, пароля, параметров и фрагмента.','error');
+        feedback(info,'Укажите HTTP(S)-адрес API без логина, пароля, параметров и фрагмента.','error');
         return;
       }
     }
@@ -898,6 +991,37 @@ function providerSettings(box,preset=null,note='') {
       row.append(desc); list.append(row); continue;
     }
     row.append(desc,button('Изменить',()=>{providerSettings(box,provider); q('input[name=name]',box).focus();},'button quiet'));
+    if (provider.kind===pulseKind) {
+      const result=element('small','muted');
+      result.setAttribute('role','status');
+      desc.append(result);
+      const guide=element('a',null,'Как подключить Dot');
+      guide.href='https://github.com/Beykus-Y/goloom/blob/main/docs/PULSE.md';
+      guide.target='_blank';
+      guide.rel='noopener noreferrer';
+      desc.append(guide);
+      const check=button('Проверить Pulse',()=>lock(check,async()=>{
+        result.textContent='Подключение…';
+        try {
+          const info=await api('/providers/'+encodeURIComponent(provider.id)+'/pulse');
+          if (!box.isConnected) return;
+          pulseModels(info.models);
+          const stats=info.subscriptions==null?'Метрики недоступны':
+            'Подписок MCP — '+info.subscriptions+' · Свободно — '+info.warm+' · Активных сессий — '+info.active_sessions;
+          result.textContent='Моделей в каталоге — '+info.models.length+' · '+stats+(info.subscriptions===0?' · Подключите Dot к /mcp.':'');
+        } catch(e) { result.textContent=errors(e); }
+      }),'button quiet');
+      const replenish=button('Пополнить пул',()=>{
+        if (!confirm('Запросить запуск недостающих субагентов по настройкам Pulse Relay? Это может расходовать квоту Dots.')) return;
+        lock(replenish,async()=>{
+          try {
+            const reply=await api('/providers/'+encodeURIComponent(provider.id)+'/pulse/replenish',{method:'POST',body:{confirm:true}});
+            result.textContent=reply.requested?'Запрошено исполнителей — '+reply.requested+'. Проверьте состояние через несколько секунд.':'Свободные места заполнены, уже запрошены или пул отключён.';
+          } catch(e) {result.textContent=errors(e);}
+        });
+      },'button quiet');
+      row.append(check,replenish);
+    }
     const remove = button('Удалить',()=>{
       if (!confirm('Удалить этого провайдера?')) return;
       lock(remove, async () => {
