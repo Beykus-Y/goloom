@@ -281,24 +281,29 @@ func (a *App) gitImport(w http.ResponseWriter, r *http.Request, u user) {
 	defer a.chatRuns.Delete(c)
 	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
 	defer cancel()
-	var bound bool
-	if e := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM git_workspaces WHERE user_id=$1 AND chat_id=$2)`, u.ID, c).Scan(&bound); e != nil {
-		fail(w, 500, "Could not inspect workflow")
+	out, code, e := a.importGitSnapshot(ctx, u, c, repo, branch)
+	if e != nil {
+		fail(w, code, e.Error())
 		return
 	}
+	reply(w, code, out)
+}
+
+func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch string) (map[string]any, int, error) {
+	var bound bool
+	if e := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM git_workspaces WHERE user_id=$1 AND chat_id=$2)`, u.ID, c).Scan(&bound); e != nil {
+		return nil, 500, errors.New("Could not inspect workflow")
+	}
 	if bound {
-		fail(w, 409, "Use a new chat for another GitHub snapshot")
-		return
+		return nil, 409, errors.New("Use a new chat for another GitHub snapshot")
 	}
 	key, e := a.gitKey(ctx, u.ID)
 	if e != nil {
-		fail(w, 500, "Could not decrypt GitHub access token")
-		return
+		return nil, 500, errors.New("Could not decrypt GitHub access token")
 	}
 	head, entries, e := a.fetchGitSnapshot(ctx, key, repo, branch)
 	if e != nil {
-		fail(w, 502, e.Error())
-		return
+		return nil, 502, e
 	}
 	// An empty SHA marks every skipped path; a later push may not replace one.
 	manifest := map[string]string{}
@@ -314,32 +319,27 @@ func (a *App) gitImport(w http.ResponseWriter, r *http.Request, u user) {
 		}
 		raw, e := a.gitBlob(ctx, key, repo, f.SHA)
 		if e != nil {
-			fail(w, 502, e.Error())
-			return
+			return nil, 502, e
 		}
 		if len(raw) != f.Size || total+len(raw) > gitImportBudget {
-			fail(w, 502, "GitHub blob size differs from the tree")
-			return
+			return nil, 502, errors.New("GitHub blob size differs from the tree")
 		}
 		data[f.Path] = raw
 		manifest[f.Path] = f.SHA
 		total += len(raw)
 	}
 	if len(data) == 0 {
-		fail(w, 422, "No eligible top-level regular files found")
-		return
+		return nil, 422, errors.New("No eligible top-level regular files found")
 	}
 	dir := u.ID + "/" + c
 	unlock := a.lockWorkspace(c)
 	defer unlock()
 	list, e := a.fileEntries(dir)
 	if e != nil {
-		fail(w, 500, "Could not inspect workspace")
-		return
+		return nil, 500, errors.New("Could not inspect workspace")
 	}
 	if len(list) > 0 {
-		fail(w, 409, "Use an empty chat workspace for GitHub import")
-		return
+		return nil, 409, errors.New("Use an empty chat workspace for GitHub import")
 	}
 	written := []string{}
 	keep := false
@@ -352,22 +352,19 @@ func (a *App) gitImport(w http.ResponseWriter, r *http.Request, u user) {
 	}()
 	for n, b := range data {
 		if _, e = a.writeWorkspace(dir, n, bytes.NewReader(b), false); e != nil {
-			fail(w, 500, "Could not import workspace file")
-			return
+			return nil, 500, errors.New("Could not import workspace file")
 		}
 		written = append(written, n)
 	}
 	payload, e := json.Marshal(manifest)
 	if e != nil {
-		fail(w, 500, "Could not encode Git snapshot")
-		return
+		return nil, 500, errors.New("Could not encode Git snapshot")
 	}
 	if _, e = a.db.Exec(ctx, `INSERT INTO git_workspaces(chat_id,user_id,repo,branch,head,manifest) VALUES($1,$2,$3,$4,$5,$6)`, c, u.ID, repo, branch, head, payload); e != nil {
-		fail(w, 500, "Could not save Git snapshot")
-		return
+		return nil, 500, errors.New("Could not save Git snapshot")
 	}
 	keep = true
-	reply(w, 201, map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": len(written), "skipped": len(entries) - len(written)})
+	return map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": len(written), "skipped": len(entries) - len(written), "sha": head, "kind": "snapshot"}, 201, nil
 }
 func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	var s gitState

@@ -273,10 +273,10 @@ func TestLocalPulseProtocol(t *testing.T) {
 		return "http://127.0.0.1:" + port + "/v1", key, model, pulseKind, nil
 	}
 	options := agentOptions{session: a.pulseSession(uid, chatID, "relay", 1, model, "direct")}
-	history := []completionMessage{{Role: "user", Content: "list files"}}
+	history := []completionMessage{{Role: "user", Content: "Edit check.txt"}}
 	recorder := httptest.NewRecorder()
 	answer, err := a.runAgent(ctx, newStream(recorder), authorize, user{ID: uid}, chatID, history, options)
-	if err != nil || answer != "found check.txt" || !strings.Contains(recorder.Body.String(), "file_list") {
+	if err != nil || answer != "verified edit" || !strings.Contains(recorder.Body.String(), "file_edit") || !strings.Contains(recorder.Body.String(), "file_read") {
 		t.Fatal(err, answer)
 	}
 }

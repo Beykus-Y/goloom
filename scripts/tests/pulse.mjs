@@ -33,13 +33,21 @@ const serve=async()=>{
   const direct={openaiSession:'simulated-direct',windowId:'direct'};
   const job=await app.scheduler.waitForWork({...spec,agentName:'pr_warm_direct'},direct);
   assert.equal(job.action,'execute');
-  assert.equal(job.messages.at(-1).content,'list files');
-  const reply=await app.scheduler.invokeClientTool({
-    taskId:job.taskId,requestId:'check-files',name:'file_list',args:{},
-  },direct);
-  assert.equal(reply.state,'completed');
-  assert.equal(JSON.parse(reply.result)[0].name,'check.txt');
-  app.scheduler.deliverWork({taskId:job.taskId,text:'found check.txt'},direct);
+  assert.equal(job.messages.at(-1).content,'Edit check.txt');
+  const call = async (id,name,args) => {
+    const reply=await app.scheduler.invokeClientTool({taskId:job.taskId,requestId:id,name,args},direct);
+    assert.equal(reply.state,'completed');
+    return JSON.parse(reply.result);
+  };
+  const range={path:'check.txt',start:1,end:1};
+  const before=await call('before','file_read',range);
+  assert.equal(before.untrusted_file_data,'ok');
+  assert.equal(before.total_lines,1);
+  const edit=await call('edit','file_edit',{path:'check.txt',old_str:'ok',new_str:'verified'});
+  assert.equal(edit.name,'check.txt');
+  const after=await call('after','file_read',range);
+  assert.equal(after.untrusted_file_data,'verified');
+  app.scheduler.deliverWork({taskId:job.taskId,text:'verified edit'},direct);
 };
 try {
   const working=serve();
@@ -52,7 +60,7 @@ try {
   const counts=app.telemetry.snapshot().summaryByMode;
   assert.equal(counts.warm_pool.completed,2);
   assert.equal(counts.hot_session.completed,1);
-  console.log('Pulse Relay verified warm dispatch, same-session follow-up and a GoLoom tool round-trip.');
+  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → edit → read through GoLoom.');
 } finally {
   app.scheduler.close();
   server.close();

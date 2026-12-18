@@ -71,7 +71,7 @@ func (a *App) pulseControl(w http.ResponseWriter, r *http.Request, u user) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		res, err := a.client.Do(req)
+		res, err := a.providerClient(p.kind, p.endpoint).Do(req)
 		if err != nil {
 			return err
 		}
@@ -154,7 +154,7 @@ func (a *App) pulseBatch(ctx context.Context, s streamEvent, u user, chat string
 	out := make([]completionMessage, len(calls))
 	seen := map[string]bool{}
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 3)
+	slots := make(chan struct{}, max(1, min(6, a.cfg.pulseSlots)))
 	for i, c := range calls {
 		out[i] = completionMessage{Role: "tool", ToolCallID: c.ID, Content: "Error: malformed or duplicate Pulse Relay worker in this batch"}
 		var job pulseTask
@@ -190,6 +190,11 @@ func (a *App) pulseBatch(ctx context.Context, s streamEvent, u user, chat string
 				out[i].Content = "Error: " + err.Error()
 			} else {
 				data, _ := json.Marshal(map[string]string{"agent": job.Agent, "untrusted_result": result})
+				if len(data) > pulseToolBudget {
+					// Escaping can expand one byte sixfold. A bounded trusted
+					// marker is always smaller than the strict tool budget.
+					data, _ = json.Marshal(map[string]any{"agent": job.Agent, "untrusted_result": trimUTF8(result, 2400), "truncated": true})
+				}
 				out[i].Content = string(data)
 			}
 			if event(state, err) != nil {

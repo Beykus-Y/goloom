@@ -3,7 +3,9 @@ name: goloom-pulse
 services:
   pulse-relay:
     build:
-      context: "https://github.com/blankTwo/pulse-relay-mcp.git#cecd385f57ff62723d50c22571be9cc97f1a90d8"
+      context: ./relay
+      additional_contexts:
+        pulse_upstream: "https://github.com/blankTwo/pulse-relay-mcp.git#cecd385f57ff62723d50c22571be9cc97f1a90d8"
     environment:
       HOST: 0.0.0.0
       PORT: "8787"

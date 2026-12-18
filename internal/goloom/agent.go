@@ -26,6 +26,8 @@ type toolCall struct {
 	} `json:"function"`
 }
 type completionMessage struct {
+	seq   int64
+	media []mediaPart
 	// Some thinking-mode providers require this opaque field on tool follow-ups.
 	// It stays inside the same provider turn, outside SSE, the database and workers.
 	Reasoning  string     `json:"reasoning_content,omitempty"`
@@ -75,11 +77,12 @@ func (a *App) specs() []toolSpec {
 }
 
 type streamEvent struct {
-	w  http.ResponseWriter
-	mu *sync.Mutex
+	w      http.ResponseWriter
+	mu     *sync.Mutex
+	record func(string, json.RawMessage) error
 }
 
-func newStream(w http.ResponseWriter) streamEvent { return streamEvent{w, &sync.Mutex{}} }
+func newStream(w http.ResponseWriter) streamEvent { return streamEvent{w: w, mu: &sync.Mutex{}} }
 
 // Relay workers may be idle while waiting for a Dot to claim the task.
 func (s streamEvent) heartbeat(ctx context.Context, cancel context.CancelFunc) func() {
@@ -113,6 +116,9 @@ func (s streamEvent) send(name string, v any) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.record != nil {
+		return s.record(name, raw)
+	}
 	c := http.NewResponseController(s.w)
 	_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	defer c.SetWriteDeadline(time.Time{})
@@ -126,12 +132,14 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	if !ok {
 		return
 	}
+	durable := r.Pattern == "POST /api/chats/{chat}/runs"
 	var in struct {
-		Content    string `json:"content"`
-		ProviderID string `json:"provider_id"`
-		PulseID    string `json:"pulse_provider_id"`
-		PulseModel string `json:"pulse_model"`
-		Model      string `json:"model"`
+		Attachments []string `json:"attachments"`
+		Content     string   `json:"content"`
+		ProviderID  string   `json:"provider_id"`
+		PulseID     string   `json:"pulse_provider_id"`
+		PulseModel  string   `json:"pulse_model"`
+		Model       string   `json:"model"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -142,9 +150,14 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "Invalid message, provider, or model")
 		return
 	}
+	transferred := false
 	select {
 	case a.streamSlots <- struct{}{}:
-		defer func() { <-a.streamSlots }()
+		defer func() {
+			if !transferred {
+				<-a.streamSlots
+			}
+		}()
 	default:
 		fail(w, 429, "Too many requests in progress")
 		return
@@ -153,7 +166,11 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 409, "Chat has a request in progress")
 		return
 	}
-	defer a.chatRuns.Delete(c)
+	defer func() {
+		if !transferred {
+			a.chatRuns.Delete(c)
+		}
+	}()
 	lookup, finishLookup := context.WithTimeout(r.Context(), 10*time.Second)
 	initial, e := a.lookupProvider(lookup, u, in.ProviderID)
 	finishLookup()
@@ -173,8 +190,16 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	if initial.kind == pulseKind || in.PulseID != "" {
 		timeout = 15 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
+	base := r.Context()
+	if durable {
+		base = a.runCtx
+	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer func() {
+		if !transferred {
+			cancel()
+		}
+	}()
 	options := agentOptions{}
 	if initial.kind == pulseKind {
 		model := in.Model
@@ -221,16 +246,108 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		}
 		return endpoint, key, model, p.kind, nil
 	}
+	files, parts, e := a.prepareMessageFiles(ctx, u.ID, c, in.Attachments, initial.kind == pulseKind)
+	if e != nil {
+		fail(w, 400, e.Error())
+		return
+	}
+	options.media = parts
+	encodedFiles, _ := json.Marshal(files)
+	if len(files) == 0 {
+		encodedFiles = []byte("[]")
+	}
 	history, e := a.buildHistory(ctx, u.ID, c)
 	if e != nil {
 		fail(w, 500, "Could not load conversation")
 		return
 	}
-	if _, e = a.db.Exec(ctx, `INSERT INTO messages(id,chat_id,role,content) SELECT $1,id,'user',$2 FROM chats WHERE user_id=$3 AND id=$4`, id(), in.Content, u.ID, c); e != nil {
+	selectedModel := in.Model
+	if selectedModel == "" {
+		selectedModel = initial.model
+	}
+	run := runInfo{ID: id(), Chat: c, Status: "running", Model: selectedModel}
+	tx, e := a.db.Begin(ctx)
+	if e != nil {
+		fail(w, 500, "Could not start run")
+		return
+	}
+	defer tx.Rollback(context.Background())
+	if durable {
+		if e = a.reserveRun(ctx, tx, u.ID, run); e != nil {
+			if errors.Is(e, errRunLimit) {
+				fail(w, 429, "Лимит параллельных задач исчерпан")
+			} else {
+				fail(w, 409, "Не удалось начать задачу")
+			}
+			return
+		}
+	}
+	messageID := id()
+	if e = tx.QueryRow(ctx, `INSERT INTO messages(id,chat_id,role,content,assistant_files) SELECT $1,id,'user',$2,$5 FROM chats WHERE user_id=$3 AND id=$4 RETURNING seq`, messageID, in.Content, u.ID, c, encodedFiles).Scan(&options.seq); e != nil || tx.Commit(ctx) != nil {
 		fail(w, 500, "Could not save message")
 		return
 	}
-	history = append(history, completionMessage{Role: "user", Content: in.Content})
+	history = append(history, completionMessage{Role: "user", Content: in.Content, seq: options.seq})
+	finish := func(s streamEvent) (string, error) {
+		if e := s.send("status", map[string]string{"name": "provider", "state": "running"}); e != nil {
+			return "", e
+		}
+		artifacts := []fileEntry{}
+		answer, e := a.runAgent(ctx, s, authorize, u, c, history, options, &artifacts)
+		if e != nil {
+			return "", e
+		}
+		raw, _ := json.Marshal(artifacts)
+		var seq int64
+		// Acknowledge the mirrored assistant message in the same commit as its storage.
+		tx, e := a.db.Begin(ctx)
+		if e != nil {
+			return "", errors.New("Could not save model response")
+		}
+		defer tx.Rollback(context.Background())
+		if e = tx.QueryRow(ctx, `INSERT INTO messages(id,chat_id,role,content,assistant_files) VALUES($1,$2,'assistant',$3,$4) RETURNING seq`, id(), c, answer, raw).Scan(&seq); e != nil {
+			return "", errors.New("Could not save model response")
+		}
+		if options.session != "" {
+			if _, e = tx.Exec(ctx, `UPDATE pulse_session_sync SET last_synced_message_id=$1 WHERE session_id=$2 AND last_synced_message_id=$3`, seq, options.session, options.seq); e != nil {
+				return "", errors.New("Could not save session cursor")
+			}
+		}
+		// Do not append a model answer to a cancelled run. Committing completion
+		// with the answer closes the crash window between durable state and history.
+		if durable {
+			tag, err := tx.Exec(ctx, `WITH ended AS (UPDATE chat_runs SET status='done' WHERE id=$1 AND status='running' RETURNING id) INSERT INTO chat_run_events(run_id,name,data) SELECT id,'done','{}'::jsonb FROM ended`, run.ID)
+			if err != nil || tag.RowsAffected() != 1 {
+				return "", errors.New("Задача больше не активна")
+			}
+		}
+		if tx.Commit(ctx) != nil {
+			return "", errors.New("Could not save model response")
+		}
+		return answer, nil
+	}
+	if durable {
+		a.runMu.Lock()
+		if a.runCtx.Err() != nil {
+			a.runMu.Unlock()
+			a.endRun(run.ID, "failed", "Сервер останавливается")
+			fail(w, 503, "Сервер останавливается")
+			return
+		}
+		a.liveRuns.Store(run.ID, cancel)
+		a.runWG.Add(1)
+		transferred = true
+		go func() {
+			defer a.runWG.Done()
+			defer a.liveRuns.Delete(run.ID)
+			defer cancel()
+			defer func() { <-a.streamSlots; a.chatRuns.Delete(c) }()
+			a.executeRun(ctx, run, finish)
+		}()
+		a.runMu.Unlock()
+		reply(w, 202, run)
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
@@ -238,18 +355,8 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	if options.team != nil || options.session != "" {
 		defer s.heartbeat(ctx, cancel)()
 	}
-	if s.send("status", map[string]string{"name": "provider", "state": "running"}) != nil {
-		return
-	}
-	artifacts := []fileEntry{}
-	answer, e := a.runAgent(ctx, s, authorize, u, c, history, options, &artifacts)
-	if e != nil {
+	if _, e := finish(s); e != nil {
 		_ = s.send("error", map[string]string{"error": e.Error()})
-		return
-	}
-	files, _ := json.Marshal(artifacts)
-	if _, e = a.db.Exec(ctx, `INSERT INTO messages(id,chat_id,role,content,assistant_files) VALUES($1,$2,'assistant',$3,$4)`, id(), c, answer, files); e != nil {
-		_ = s.send("error", map[string]string{"error": "Could not save model response"})
 		return
 	}
 	_ = s.send("done", struct{}{})
@@ -262,7 +369,7 @@ func (a *App) buildHistory(ctx context.Context, owner, chat string) ([]completio
 	if e := a.db.QueryRow(ctx, `SELECT COALESCE(string_agg(content,E'\n'), '') FROM (SELECT content FROM memories WHERE user_id=$1 ORDER BY created_at DESC LIMIT 10) m`, owner).Scan(&memory); e != nil {
 		return nil, e
 	}
-	rows, e := a.db.Query(ctx, `SELECT role,content FROM (SELECT seq,role,content FROM messages WHERE chat_id=$1 ORDER BY seq DESC LIMIT 24) recent ORDER BY seq`, chat)
+	rows, e := a.db.Query(ctx, `SELECT seq,role,content FROM (SELECT seq,role,content FROM messages WHERE chat_id=$1 ORDER BY seq DESC LIMIT 24) recent ORDER BY seq`, chat)
 	if e != nil {
 		return nil, e
 	}
@@ -279,7 +386,7 @@ func (a *App) buildHistory(ctx context.Context, owner, chat string) ([]completio
 	max := 96000
 	for rows.Next() {
 		var m completionMessage
-		if e = rows.Scan(&m.Role, &m.Content); e != nil {
+		if e = rows.Scan(&m.seq, &m.Role, &m.Content); e != nil {
 			return nil, e
 		}
 		recent = append(recent, m)
@@ -298,6 +405,8 @@ func (a *App) buildHistory(ctx context.Context, owner, chat string) ([]completio
 type authorizeProvider func(context.Context) (string, string, string, string, error)
 
 type agentOptions struct {
+	media   []mediaPart
+	seq     int64
 	team    *pulseTeam
 	session string
 }
@@ -308,19 +417,37 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 	if options.team != nil {
 		specs = append(specs, pulseSpec(options.team.model))
 	}
+	var syncState *pulseTurn
+	if options.session != "" && options.seq > 0 {
+		var err error
+		syncState, err = a.beginPulseTurn(ctx, chat, options.session, options.seq, history, options.media)
+		if err != nil {
+			return "", err
+		}
+	}
 	totalCalls := 0
 	for step := 0; step < 5; step++ {
 		url, key, model, kind, e := authorize(ctx)
 		if e != nil {
 			return "", e
 		}
-		m, e := a.complete(ctx, url, key, model, kind, history, specs, options.session, func(delta string) error {
+		currentSpecs := specs
+		if kind == pulseKind {
+			currentSpecs = a.pulseWorkspaceSpecs()
+		}
+		emit := func(delta string) error {
 			if len(delta)+output.Len() > 64<<10 {
 				return errors.New("Response too long")
 			}
 			output.WriteString(delta)
 			return s.send("delta", map[string]string{"content": delta})
-		})
+		}
+		var m completionMessage
+		if syncState != nil && kind == pulseKind {
+			m, e = syncState.complete(ctx, a, url, key, model, history, currentSpecs, emit)
+		} else {
+			m, e = a.complete(ctx, url, key, model, kind, history, currentSpecs, options.session, emit)
+		}
 		if e != nil {
 			return "", e
 		}
@@ -360,9 +487,28 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 			}
 			var result string
 			var files []fileEntry
-			if name == "python_exec" || name == "bash_exec" {
+			switch {
+			case kind == pulseKind && name == "sandbox_exec":
+				var in struct {
+					Cmd string `json:"cmd"`
+				}
+				if !decodeToolArgs(t.Function.Args, &in) {
+					result = "Error: invalid sandbox command"
+				}
+				if result == "" {
+					t.Function.Name = "bash_exec"
+					raw, _ := json.Marshal(map[string]string{"source": in.Cmd})
+					t.Function.Args = string(raw)
+					result, files = a.sandboxTool(ctx, s, u, chat, t)
+				}
+			case kind == pulseKind:
+				result, files = a.pulseWorkspaceTool(ctx, u, chat, t)
+				if len(files) > 0 {
+					_ = s.send("workspace_files", map[string]any{"files": files})
+				}
+			case name == "python_exec" || name == "bash_exec":
 				result, files = a.sandboxTool(ctx, s, u, chat, t)
-			} else {
+			default:
 				result = a.perform(ctx, u, chat, t)
 				if name == "file_write" && !strings.HasPrefix(result, "Error:") {
 					var entry fileEntry
@@ -371,6 +517,9 @@ func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizePr
 						_ = s.send("workspace_files", map[string]any{"files": files})
 					}
 				}
+			}
+			if kind == pulseKind && len(result) > pulseToolBudget {
+				result = a.pulseBoundSandbox(u.ID, chat, result)
 			}
 			history = append(history, completionMessage{Role: "tool", ToolCallID: t.ID, Content: result})
 			if len(files) > 0 {
@@ -405,8 +554,15 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	if len(specs) > 0 {
 		body["tools"] = specs
 	}
+	opts, _ := ctx.Value(pulseContextKey{}).(*pulseWire)
+	if opts != nil && kind == pulseKind {
+		opts.decorate(body, messages)
+	}
 	var requestBody any = body
 	path := "/chat/completions"
+	if kind == pulseKind && opts != nil && (opts.Parent != "" || opts.receiptOnly) {
+		path = "/goloom/sync-v1"
+	}
 	if kind == anthropicKind {
 		payload, e := anthropicRequest(model, messages, specs)
 		if e != nil {
@@ -418,6 +574,9 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	payload, e := json.Marshal(requestBody)
 	if e != nil {
 		return m, errors.New("Could not encode model request")
+	}
+	if kind == pulseKind && len(payload) > pulseMaxJSON {
+		return m, errors.New("Pulse: сообщение превышает бюджет 64 КиБ; уменьшите вложения или текст")
 	}
 	r, e := http.NewRequestWithContext(ctx, "POST", endpoint+path, bytes.NewReader(payload))
 	if e != nil {
@@ -431,7 +590,7 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	} else {
 		r.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := *a.client
+	client := *a.providerClient(kind, endpoint)
 	if kind == pulseKind {
 		r.Header.Set("X-Session-Id", session)
 		client.Timeout = pulseTimeout
@@ -444,6 +603,12 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 		return m, errors.New("Could not connect to model provider")
 	}
 	defer p.Body.Close()
+	if opts != nil {
+		opts.capable = p.Header.Get("X-GoLoom-Sync") == "1"
+	}
+	if path == "/goloom/sync-v1" && p.StatusCode == http.StatusNotFound {
+		return m, errPulseRouteMissing
+	}
 	if p.StatusCode != 200 {
 		return m, unavailable(p.StatusCode)
 	}
@@ -565,6 +730,8 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 				switch detail.Code {
 				case "429":
 					return m, unavailable(429)
+				case "goloom_cold":
+					return m, errPulseCold
 				case "504":
 					return m, unavailable(504)
 				case "503":

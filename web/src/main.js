@@ -1,4 +1,4 @@
-import {api, readEvents} from './api.js';
+import {api} from './api.js';
 import {errorText as errors, providerError} from './errors.js';
 import {mountAdmin, roleText} from './admin.js';
 import {markdownRenderer} from './markdown.js';
@@ -8,6 +8,19 @@ import './style.css';
 const md = markdownRenderer(window);
 const app = document.querySelector('#app');
 const state = { version:null, user:null, chats:[], providers:[], active:null, busy:null, uploading:null, approvals:new Map(), epoch:0, view:0, loaded:true, drafts:new Map(), models:new Map() };
+const pendingFiles = new Map(), runState = new Map(), observers = new Map(), catalog = new Map(), starting = new Set();
+const runStatus = {starting:'Запуск',running:'В работе',done:'Готово',failed:'Ошибка',cancelled:'Остановлено'};
+const currentBusy = () => starting.has(state.active) || runState.get(state.active)?.status==='running';
+const activeFiles = id => pendingFiles.get(id) ?? [];
+function renderPending(){
+  const box=q('#composer-files');box.replaceChildren();
+  for(const file of activeFiles(state.active)){
+    const chip=element('span','queued-file');chip.append(downloadLink(state.active,file,'file-chip'));
+    const remove=button('×',()=>{pendingFiles.set(state.active,activeFiles(state.active).filter(x=>x.name!==file.name));renderPending();},'remove-file');
+    remove.setAttribute('aria-label','Открепить '+file.name);chip.append(remove);box.append(chip);
+  }
+  box.hidden=!box.childElementCount;
+}
 const chatPath = id => '/chats/' + encodeURIComponent(id);
 const defer = fn => Promise.resolve().then(fn);
 const icon = (name, width=20) => {
@@ -119,7 +132,7 @@ function shell() {
           <div class="drop-hint" hidden>Отпустите файл, чтобы прикрепить к чату</div>
           <div id="composer-files" class="composer-files" aria-label="Прикреплённые файлы" hidden></div>
           <input type="file" id="attachment-input" multiple hidden>
-          <label class="sr-only" for="prompt">Сообщение</label><textarea id="prompt" name="message" rows="2" placeholder="Чем помочь?" required></textarea>
+          <label class="sr-only" for="prompt">Сообщение</label><textarea id="prompt" name="message" rows="2" placeholder="Чем помочь?"></textarea>
           <div id="pulse-row" hidden>
             <div class="pulse-controls">
               <label for="pulse-provider">Субагенты</label>
@@ -128,7 +141,7 @@ function shell() {
             </div>
             <small class="muted" id="pulse-hint" hidden>Модель может передавать задания и данные из чата выбранному Pulse Relay.</small>
           </div>
-          <datalist id="pulse-models"></datalist>
+          <datalist id="pulse-models"></datalist><datalist id="provider-models"></datalist>
           <div class="composer-bar">
             <button type="button" class="icon-button" id="attach" title="Прикрепить файл" aria-label="Прикрепить файл">${icon('attach',18)}</button>
             <label class="sr-only" for="provider">Провайдер</label><select id="provider" class="provider" aria-label="Провайдер"></select>
@@ -180,7 +193,7 @@ function shell() {
   workspace.ondragover = event => {
     if (!drag(event) || workspace.dataset.section !== 'chat') return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = state.uploading || state.busy ? 'none' : 'copy';
+    event.dataTransfer.dropEffect = state.uploading || currentBusy() ? 'none' : 'copy';
     q('.drop-hint').hidden = false;
   };
   workspace.ondragleave = event => {
@@ -193,11 +206,11 @@ function shell() {
     const attachments = Array.from(event.dataTransfer?.files ?? []);
     if (attachments.length) attachFiles(attachments);
   };
-  q('#stop').onclick = () => state.busy?.controller.abort();
+  q('#stop').onclick = async () => { const id=state.active, r=runState.get(id); if(!r || r.status!=='running')return; try{await api(chatPath(id)+'/runs/'+encodeURIComponent(r.id),{method:'DELETE'});}catch(e){if(state.active===id)showError(errors(e));}};
   q('#prompt').onkeydown = e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      if (!state.busy) q('.composer').requestSubmit();
+      if (!currentBusy()) q('.composer').requestSubmit();
     }
   };
   q('#prompt').oninput = e => state.drafts.set(state.active ?? '', e.target.value);
@@ -237,6 +250,9 @@ async function route() {
   createChat({mode:path==='/' ? null : 'replace',focus:false,clear:false});
 }
 window.addEventListener('popstate',()=>{route();});
+// Stop observers, never server jobs, when the page is frozen or closed.
+window.addEventListener('pagehide',()=>observers.clear());
+window.addEventListener('pageshow',e=>{if(e.persisted && state.user)route();});
 function setSection(section) {
   if (section === 'admin' && !isAdmin()) section = 'chat';
   const page = q('#section-page');
@@ -277,7 +293,7 @@ async function start(user) {
   state.user = user;
   state.chats = []; state.providers = []; state.active = null; state.loaded = true; state.view=0;
   state.uploading=null; state.approvals.clear();
-  state.drafts.clear(); state.models.clear();
+  state.drafts.clear(); state.models.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
   const epoch = ++state.epoch;
   shell();
   renderChats(); renderProviders(); resetFeed();
@@ -290,6 +306,8 @@ async function start(user) {
   }
   if (chats.status === 'fulfilled') state.chats = chats.value ?? [];
   if (providers.status === 'fulfilled') state.providers = providers.value ?? [];
+  for(const c of state.chats) if(c.last_run)runState.set(c.id,c.last_run);
+  for(const [id,r] of Array.from(runState).filter(([,r])=>r.status==='running').slice(0,6)) observe(id,r,null);
   renderChats(); renderProviders();
   const problem = [chats,providers].find(r=>r.status === 'rejected');
   if (location.pathname===initialPath && state.view===0) await route();
@@ -305,6 +323,8 @@ function renderChats() {
     const glyph = element('span','chat-glyph');
     glyph.innerHTML = icon('chat',16);
     b.prepend(glyph);
+    const run=runState.get(chat.id);
+    if(run){const badge=element('small','run-badge',runStatus[run.status]||'Задача');badge.dataset.status=run.status;badge.title=[run.model,run.id].filter(Boolean).join(' · ');b.append(badge);}
     if (chat.id === state.active) b.setAttribute('aria-current','page');
     const row=element('div','chat-row');
     const remove=button('',()=>removeChat(chat,remove),'icon-button chat-delete');
@@ -360,8 +380,13 @@ function providerDefaults() {
   model.readOnly = Boolean(p?.shared);
   model.title = p?.shared ? 'Модель задана владельцем провайдера' : '';
   model.placeholder = p?.model || 'Модель по умолчанию';
-  if (p?.kind===pulseKind) model.setAttribute('list','pulse-models');
-  else model.removeAttribute('list');
+  if(p&&!p.shared){
+    model.setAttribute('list','provider-models');
+    const fill=()=>{if(q('#provider')?.value!==selected)return;const items=[p.model,...(catalog.get(selected)??[]),...(p.kind===pulseKind?Array.from(q('#pulse-models').options,x=>x.value):[])];
+      q('#provider-models').replaceChildren(...Array.from(new Set(items.filter(Boolean)),x=>new Option(x,x)));};fill();
+    const epoch=state.epoch;
+    if(!catalog.has(selected))api('/providers/'+encodeURIComponent(selected)+'/models').then(x=>{if(state.epoch===epoch){catalog.set(selected,x?.models??[]);fill();}}).catch(()=>{});
+  }else model.removeAttribute('list');
   const workers=q('#pulse-provider');
   workers.replaceChildren(new Option('Отключены',''));
   for (const relay of state.providers.filter(v=>v.kind===pulseKind && !v.shared)) {
@@ -391,7 +416,7 @@ function resetFeed() {
   q('#files').disabled = !chat;
   q('#file-strip').replaceChildren();
   q('#file-strip').hidden = true;
-  q('#composer-files').replaceChildren(); q('#composer-files').hidden = true;
+  renderPending();
   renderApprovals();
   q('#prompt').value = state.drafts.get(state.active ?? '') ?? '';
   if (!chat) {
@@ -442,10 +467,14 @@ async function openChat(id, {navigate=true,mode='push'}={}) {
   const loading = element('p','loading','Загружаем переписку…');
   feed.append(loading);
   try {
-    const messages = await api(chatPath(id) + '/messages');
+    const [latest,messages] = await Promise.all([api(chatPath(id)+'/runs/latest').catch(()=>undefined),api(chatPath(id)+'/messages')]);
     if (epoch !== state.epoch || view !== state.view) return;
     loading.remove();
     for (const entry of messages ?? []) message(entry.role,entry.content,feed,entry.files,id);
+    if(latest){runState.set(id,latest);renderChats();
+      if(latest.status==='running'){const output=message('assistant','');observe(id,latest,output);}
+      else runJournal(id,latest,feed);
+    }
     emptyChat(); scrollFeed(true);
   } catch (e) {
     if (epoch !== state.epoch || view !== state.view) return;
@@ -498,7 +527,7 @@ async function removeChat(chat,button) {
   });
 }
 async function attachFiles(files,{rename=false}={}) {
-  if (!state.user || !state.loaded || state.busy || state.uploading) {
+  if (!state.user || !state.loaded || currentBusy() || state.uploading) {
     showError('Дождитесь завершения текущего действия.');
     return;
   }
@@ -521,7 +550,10 @@ async function attachFiles(files,{rename=false}={}) {
       let name=file.name || 'вложение';
       if (rename && /^image\.[a-z0-9]+$/i.test(name)) name='скриншот-'+Date.now()+'-'+i+name.slice(name.lastIndexOf('.'));
       body.append('file',file,name);
-      try { await api(chatPath(id)+'/files',{method:'POST',body}); }
+      try { if(activeFiles(id).length>=12)throw new Error('В сообщении не более 12 вложений.');
+        const added=await api(chatPath(id)+'/files',{method:'POST',body});if(epoch!==state.epoch)return;
+        pendingFiles.set(id,[...activeFiles(id).filter(v=>v.name!==added.name),added]);if(state.active===id)renderPending();
+      }
       catch(e) {problems.push(name+': '+errors(e));}
     }
     await refreshFileStrip(id);
@@ -538,8 +570,8 @@ async function attachFiles(files,{rename=false}={}) {
   }
 }
 function syncSend() {
-  const busy = Boolean(state.busy);
-  const stopping = state.busy?.phase === 'stream';
+  const busy = currentBusy();
+  const stopping = runState.get(state.active)?.status==='running';
   q('#send').hidden = Boolean(stopping);
   q('#send').disabled = busy || Boolean(state.uploading) || !state.loaded || !q('#provider').value;
   q('#stop').hidden = !stopping;
@@ -554,12 +586,13 @@ function showMessageFiles(row,id,files) {
   let cards=q('.message-files',row);
   if (!cards) {
     cards=element('div','message-files');
-    cards.setAttribute('aria-label','Созданные файлы');
+    cards.setAttribute('aria-label','Вложения сообщения');
     row.append(cards);
   }
   for (const file of usable) {
     if (Array.from(cards.children).some(link=>link.download===file.name)) continue;
     const link=downloadLink(id,file,'file-card');
+    if (/\.(png|jpe?g)$/i.test(file.name)){const img=element('img','message-preview');img.alt='Предпросмотр: '+file.name;img.loading='lazy';img.src='/api'+chatPath(id)+'/preview/'+encodeURIComponent(file.name);img.onerror=()=>img.remove();link.prepend(img);}
     link.append(element('small','muted',size(file.size)));
     cards.append(link);
   }
@@ -649,112 +682,94 @@ function toolStatus(data) {
   return action ? name+' · '+action : 'Обрабатываем запрос…';
 }
 
+// A browser observes a server run. It never submits the prompt again to reconnect.
+function runJournal(id,run,container){
+  q('.run-journal',container)?.remove();
+  const details=element('details','run-journal');details.append(element('summary',null,'Журнал задачи · '+(runStatus[run.status]||run.status)));
+  let cursor=0,busy=false,complete=false;
+  const list=element('ol');const more=button('Показать ещё',()=>load(),'link-button');
+  const error=element('small','muted');details.append(list,more,error);container.append(details);
+  async function load(){
+    if(!details.isConnected||busy||complete)return;
+    busy=true;more.disabled=true;
+    try{
+      const data=await api(chatPath(id)+'/runs/'+encodeURIComponent(run.id)+'/events?after='+cursor);
+      if(!details.isConnected)return;
+      for(const {seq,name,data:item} of data.events??[]){
+        if(!Number.isSafeInteger(seq)||seq<=cursor)continue;cursor=seq;
+        // Final assistant text is already in its message; skip token-by-token repetition.
+        if(name==='delta'||name==='ping')continue;
+        const label={pulse:'Исполнитель',status:'Состояние',sandbox_approval:'Запрос разрешения',sandbox_result:'Песочница',workspace_files:'Файлы',done:'Завершено',error:'Ошибка'}[name]||'Событие';
+        const value=[item?.agent,item?.name,item?.state,item?.error].filter(x=>typeof x==='string').join(' · ');
+        list.append(element('li',null,label+(value?' · '+value.slice(0,240):'')));
+      }
+      complete=!data.more;more.hidden=complete;if(!list.childElementCount&&complete)error.textContent='Подробных событий нет.';
+    }catch(e){if(details.isConnected)error.textContent=errors(e);}finally{busy=false;more.disabled=false;}
+  }
+  details.ontoggle=()=>{if(details.open&&!cursor)load();};
+}
+async function observe(id, run, output) {
+  const marker={}, epoch=state.epoch;observers.set(id,marker);
+  const own=()=>observers.get(id)===marker && state.epoch===epoch;
+  const visible=()=>own() && state.active===id && output?.isConnected;
+  let seq=0,answer='',failures=0;
+  try {
+    while(own()){
+      let page;
+      try{page=await api(chatPath(id)+'/runs/'+encodeURIComponent(run.id)+'/events?after='+seq);failures=0;}
+      catch(e){if(!own())return;if(e.status===401||e.status===403||e.status===404)throw e;
+        if(visible())feedback(q('#status'),'Связь прервалась. Подключаемся к задаче повторно…');
+        await new Promise(resolve=>setTimeout(resolve,Math.min(8000,500*2**Math.min(++failures,4))));continue;}
+      if(!own())return;
+      let dirty=false;
+      for(const event of page.events??[]){
+        if(!Number.isSafeInteger(event.seq)||event.seq<=seq)continue;
+        seq=event.seq;const {name,data}=event;
+        if(name==='delta'&&typeof data.content==='string'){if(answer.length+data.content.length>2_000_000)throw Error('Ответ превышает допустимый размер.');answer+=data.content;dirty=true;}
+        if(name==='sandbox_approval')sandboxRequest(id,data);
+        if(name==='sandbox_result')sandboxResult(id,data,output);
+        if(!visible())continue;
+        if(name==='status')feedback(q('#status'),toolStatus(data));
+        if(name==='pulse')renderPulseEvent(output,data);
+        if(name==='workspace_files'){showMessageFiles(output.parentElement,id,data.files);refreshFileStrip(id);}
+        if(name==='error')showError(providerError(data));
+      }
+      if(dirty&&visible()){const feed=q('#feed'),follow=feed.scrollHeight-feed.scrollTop-feed.clientHeight<120;output.innerHTML=md(answer);if(follow)scrollFeed(true);}
+      if(page.run?.id!==run.id)throw Error('Неверный идентификатор задачи');
+      runState.set(id,page.run);renderChats();syncSend();
+      if(page.more)continue;
+      if(page.run.status!=='running'){if(visible()){feedback(q('#status'),page.run.status==='done'?'':runStatus[page.run.status]);runJournal(id,page.run,q('#feed'));refreshFileStrip(id);}
+        state.approvals.delete(id);if(state.active===id)renderApprovals();return;}
+      await new Promise(resolve=>setTimeout(resolve,500));
+    }
+  }catch(e){if(visible())showError(errors(e));}
+  finally{if(own()){observers.delete(id);syncSend();}}
+}
 async function send(event) {
   event.preventDefault();
-  if (state.busy || state.uploading || !state.loaded) return;
-  const prompt = q('#prompt'), provider_id = q('#provider').value, model = q('#model').readOnly ? '' : q('#model').value.trim(), content = prompt.value.trim();
-  if (!content || !provider_id) return;
-  const request={content,provider_id,model};
-  if (!q('#pulse-row').hidden && q('#pulse-provider').value) {
-    request.pulse_provider_id=q('#pulse-provider').value;
-    request.pulse_model=q('#pulse-model').value.trim();
-  }
-  if (new TextEncoder().encode(content).length > 24000) {showError('Сообщение превышает 24 000 байт в кодировке UTF-8.'); return;}
-  const epoch = state.epoch;
-  const controller = new AbortController();
-  const run = {controller, phase:'starting', id:state.active};
-  state.busy = run;
-  syncSend(); showError('');
-  let id = state.active, view;
-  let answer = '', status = '', cancelled = false, output = null;
-  let failure = '', dispatched = false, rendered = false;
-  let frame = 0;
-  try {
-    if (id == null) {
-      const firstText = content.split('\n')[0];
-      const title = Array.from(firstText).slice(0,40).join('');
-      id = await persistChat(title,{epoch,view:state.view,signal:controller.signal});
-      if (id==null || epoch!==state.epoch) return;
-    }
-    run.id=id;
-    view = state.view;
-    if (state.active === id) {
-      if (prompt.value.trim() === content) prompt.value = '';
-      if (state.drafts.get(id)?.trim() === content) state.drafts.delete(id);
-      message('user',content);
-      output = message('assistant','');
-      scrollFeed(true);
-    }
-    run.phase = 'stream'; syncSend();
-    if (state.active === id && state.view === view) feedback(q('#status'),'Подключаемся к модели…');
-    const streamRequest = api(chatPath(id) + '/messages',{method:'POST',signal:controller.signal,body:request,stream:true});
-    dispatched = true;
-    const stream = await streamRequest;
-    const update = () => {
-      frame = 0;
-      if (epoch !== state.epoch || state.active !== id || view !== state.view || !output?.isConnected) return;
-      const feed = q('#feed');
-      const follow = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
-      output.innerHTML = md(answer);
-      if (follow) scrollFeed(true);
-      feedback(q('#status'),status);
-    };
-    await readEvents(stream,(type,data) => {
-      if (type === 'delta' && typeof data.content === 'string') {
-        answer += data.content;
-        if (answer.length > 2_000_000) throw new Error('Ответ превышает допустимый размер.');
-        status = '';
-      }
-      if (type === 'status') status = toolStatus(data);
-      if (type === 'pulse' && state.active===id && view===state.view && output?.isConnected) {
-        renderPulseEvent(output,data);
-        status='Субагенты Pulse Relay';
-      }
-      if (type === 'sandbox_approval') sandboxRequest(id,data);
-      if (type === 'sandbox_result') sandboxResult(id,data,output);
-      if (type === 'workspace_files' && state.active===id && output?.isConnected) {
-        showMessageFiles(output.parentElement,id,data.files);
-        refreshFileStrip(id);
-      }
-      if (type === 'error') throw new Error(providerError(data));
-      if (!frame) frame = requestAnimationFrame(update);
-    });
-    if (frame) { cancelAnimationFrame(frame); frame = 0; }
-    update(); rendered = true;
-  } catch (e) {
-    cancelled = controller.signal.aborted;
-    failure = cancelled ? 'Генерация остановлена.' : errors(e);
-    if (epoch === state.epoch && state.active === id && view === state.view && output?.isConnected) {
-      output.innerHTML = md(answer);
-      if (!answer && !output.parentElement.querySelector('.sandbox-result,.message-files,.pulse-progress')) output.parentElement.remove();
-    }
-  } finally {
-    if (failure && output?.isConnected) {
-      for (const item of output.parentElement.querySelectorAll('.pulse-progress [data-state=running]')) {
-        item.dataset.state='failed';
-        item.textContent=item.textContent.replace(/в работе$/,cancelled?'ожидание остановлено':'связь прервана');
-      }
-    }
-    if (frame) cancelAnimationFrame(frame);
-    if (state.busy === run) state.busy = null;
-    if (state.approvals.has(id)) {state.approvals.delete(id); if (state.active===id) renderApprovals();}
-    if (epoch === state.epoch && q('#prompt')) {
-      syncSend();
-      if (state.active === id && id != null) refreshFileStrip(id);
-      if (state.active === id && (view === undefined || view === state.view)) {
-        feedback(q('#status'));
-        if (failure) {
-          showError(failure);
-          if ((!dispatched || !answer) && !prompt.value && !cancelled) {
-            prompt.value = content;
-            state.drafts.set(id ?? '',content);
-          }
-        }
-      } else if (id != null && state.active === id && (dispatched || rendered)) {
-        await openChat(id,{navigate:false});
-      }
-    }
-  }
+  if(currentBusy()||state.uploading||!state.loaded)return;
+  const startID=state.active, epoch=state.epoch, initialView=state.view;
+  const prompt=q('#prompt'),content=prompt.value.trim(),files=activeFiles(startID).slice(),provider_id=q('#provider').value;
+  if((!content&&!files.length)||!provider_id)return;
+  if(new TextEncoder().encode(content).length>24000){showError('Сообщение превышает 24 000 байт.');return;}
+  const request={content:content||'Посмотри вложения.',provider_id,model:q('#model').readOnly?'':q('#model').value.trim()};
+  if(files.length)request.attachments=files.map(x=>x.name);
+  if(!q('#pulse-row').hidden && q('#pulse-provider').value){request.pulse_provider_id=q('#pulse-provider').value;request.pulse_model=q('#pulse-model').value.trim();}
+  let id=startID;starting.add(id);pendingFiles.delete(id);renderPending();prompt.value='';state.drafts.delete(id??'');syncSend();showError('');
+  try{
+    if(id==null){id=await persistChat(Array.from(request.content.split('\n')[0]).slice(0,40).join(''),{epoch,view:initialView});if(id==null||epoch!==state.epoch)return;starting.add(id);}
+    const run=await api(chatPath(id)+'/runs',{method:'POST',body:request});
+    if(epoch!==state.epoch)return;
+    runState.set(id,run);
+    let output=null;
+    if(state.active===id){message('user',request.content,q('#feed'),files,id);output=message('assistant','');scrollFeed(true);}
+    renderChats();observe(id,run,output);
+  }catch(e){
+    if(epoch!==state.epoch)return;
+    if(files.length)pendingFiles.set(id,files);
+    state.drafts.set(id??'',content);
+    if(state.active===id){if(!prompt.value)prompt.value=content;renderPending();showError(errors(e));}
+  }finally{if(epoch===state.epoch){starting.delete(id);starting.delete(startID);syncSend();}}
 }
 
 async function files() {
@@ -843,18 +858,13 @@ async function refreshFileStrip(id) {
     const strip = q('#file-strip');
     const items = (list ?? []).slice().sort((a,b)=>a.name.localeCompare(b.name));
     strip.replaceChildren();
-    const chips=q('#composer-files');
-    chips.replaceChildren();
     for (const file of items.slice(0,4)) {
       strip.append(downloadLink(id,file,'file-chip'));
-      chips.append(downloadLink(id,file,'file-chip'));
     }
     if (items.length > 4) {
       strip.append(button('+'+(items.length-4)+' файл(ов)',files,'button quiet file-chip'));
-      chips.append(button('Все файлы ('+items.length+')',files,'button quiet file-chip'));
     }
     strip.hidden = !items.length;
-    chips.hidden = !items.length;
   } catch { /* Files panel reports the storage error when open. */ }
 }
 function size(bytes) {
@@ -898,6 +908,7 @@ function providerSettings(box,preset=null,note='') {
       <label>Провайдер <select name="kind"></select></label>
       <label id="base-row">Базовый URL <input name="base_url" type="url" autocomplete="off" placeholder="https://api.example.com/v1"><small class="muted" id="base-hint"></small></label>
       <label>Модель по умолчанию <input name="model" required maxlength="200" placeholder="Идентификатор модели у провайдера"></label>
+      <label>Дополнительные модели <textarea name="saved_models" rows="2" maxlength="4000" placeholder="По одному идентификатору на строку"></textarea></label>
       <label>Ключ API <input name="api_key" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false"></label>
       <small class="muted" id="key-hint"></small><div class="form-actions"><button class="button primary" type="submit">Сохранить провайдера</button></div>
       <p class="feedback" aria-live="polite"></p>
@@ -910,6 +921,11 @@ function providerSettings(box,preset=null,note='') {
   form.elements.kind.value = preset?.kind ?? 'deepseek';
   form.elements.name.value = preset?.name ?? '';
   form.elements.model.value = preset?.model ?? '';
+  if(preset){
+    const choices=form.elements.saved_models;
+    if(catalog.has(preset.id))choices.value=catalog.get(preset.id).join('\n');
+    else{choices.disabled=true;api('/providers/'+encodeURIComponent(preset.id)+'/models').then(r=>{if(!choices.isConnected)return;catalog.set(preset.id,r.models);choices.value=r.models.join('\n');choices.disabled=false;}).catch(()=>{choices.placeholder='Список недоступен, прежние модели сохранены';});}
+  }
   form.elements.base_url.value = preset?.base_url ?? '';
   q('#key-hint',box).textContent = preset?.has_key ? 'Ключ уже сохранён. Оставьте поле пустым, чтобы его не менять, или введите новый.' : 'Ключ хранится на сервере и после сохранения не отображается.';
   feedback(info,note);
@@ -955,6 +971,8 @@ function providerSettings(box,preset=null,note='') {
   form.onsubmit = event => {
     event.preventDefault();
     let body = Object.fromEntries(new FormData(form));
+    const choices=body.saved_models?.split(/[,\s]+/).filter(Boolean);delete body.saved_models;
+    if(choices && (choices.length>32||choices.some(m=>!/^[-a-zA-Z0-9_/:.]{1,200}$/.test(m)))){feedback(info,'Проверьте список моделей (до 32 идентификаторов).','error');return;}
     if (body.api_key === '') delete body.api_key;
     if (body.kind !== 'custom' && body.kind !== 'anthropic_compatible' && body.kind!==pulseKind) delete body.base_url;
     if (body.base_url) {
@@ -968,7 +986,8 @@ function providerSettings(box,preset=null,note='') {
     }
     lock(event.submitter, async () => {
       try {
-        await api('/providers'+(preset ? '/'+encodeURIComponent(preset.id) : ''),{method:preset?'PUT':'POST',body});
+        const saved=await api('/providers'+(preset ? '/'+encodeURIComponent(preset.id) : ''),{method:preset?'PUT':'POST',body});
+        if(choices&&(choices.length || catalog.has(saved.id))){await api('/providers/'+encodeURIComponent(saved.id)+'/models',{method:'PUT',body:{models:choices}});catalog.set(saved.id,choices);}
         body = null;
         form.elements.api_key.value = '';
         state.providers = await api('/providers') ?? [];
@@ -1327,7 +1346,7 @@ function endSession(note='') {
   state.busy?.controller.abort(); state.busy = null;
   state.approvals.clear(); state.uploading=null;
   state.user = null; state.chats = []; state.providers = [];
-  state.drafts.clear(); state.models.clear();
+  state.drafts.clear(); state.models.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
   loginPage('login',note);
 }
 window.addEventListener('goloom:session-expired',()=>{

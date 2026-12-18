@@ -13,6 +13,7 @@ import (
 	"net/mail"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ import (
 
 type Config struct {
 	Origin                      string
+	internalPulse               bool
+	pulseSlots                  int
 	insecure                    bool
 	registration                bool
 	encKey, sessionKey          []byte
@@ -34,6 +37,15 @@ type Config struct {
 
 func LoadConfig() (Config, error) {
 	c := Config{Origin: os.Getenv("PUBLIC_ORIGIN"), insecure: os.Getenv("INSECURE_LOCAL_COOKIE") == "true", registration: os.Getenv("ALLOW_REGISTRATION") == "true", work: "workspaces", web: "web/dist", skills: "skills", webHosts: hosts(os.Getenv("WEB_FETCH_HOSTS"))}
+	c.internalPulse = os.Getenv("GOLOOM_INTERNAL_PULSE") == "true"
+	c.pulseSlots = 6
+	if v := os.Getenv("GOLOOM_MAX_ACTIVE_RUNS"); v != "" {
+		n, e := strconv.Atoi(v)
+		if e != nil || n < 1 || n > 6 {
+			return c, errors.New("GOLOOM_MAX_ACTIVE_RUNS must be 1..6")
+		}
+		c.pulseSlots = n
+	}
 	c.ownerEmail = strings.ToLower(strings.TrimSpace(os.Getenv("GOLOOM_OWNER_EMAIL")))
 	if c.ownerEmail != "" {
 		if addr, e := mail.ParseAddress(c.ownerEmail); e != nil || addr.Address != c.ownerEmail || len(c.ownerEmail) > 254 {
@@ -92,6 +104,11 @@ type App struct {
 	authSlots, streamSlots chan struct{}
 	workspaceLocks         [256]sync.Mutex
 	chatRuns               sync.Map
+	liveRuns               sync.Map
+	runCtx                 context.Context
+	stopRuns               context.CancelFunc
+	runMu                  sync.Mutex
+	runWG                  sync.WaitGroup
 	sandboxApprovals       sync.Map
 	limiter                authLimiter
 }
@@ -113,10 +130,16 @@ func New(ctx context.Context, c Config, db *pgxpool.Pool) (*App, error) {
 		return nil, err
 	}
 	a := &App{cfg: c, db: db, gcm: gcm, workspace: workspace, client: newPublicClient(), authSlots: make(chan struct{}, 4), streamSlots: make(chan struct{}, 8)}
+	if c.pulseSlots == 0 {
+		a.cfg.pulseSlots = 6
+	}
+	a.streamSlots = make(chan struct{}, a.cfg.pulseSlots)
+	a.runCtx, a.stopRuns = context.WithCancel(context.Background())
 	if c.sandboxSocket != "" {
 		a.sandbox = sandboxClient(c.sandboxSocket)
 	}
 	if err = a.migrate(ctx); err != nil {
+		a.stopRuns()
 		workspace.Close()
 		log.Printf("database migration failed (%T)", err)
 		if errors.Is(err, errOwnerMigration) {
@@ -135,7 +158,15 @@ func (a *App) lockWorkspace(chat string) func() {
 	lock.Lock()
 	return lock.Unlock
 }
-func (a *App) Close() error { return a.workspace.Close() }
+func (a *App) Close() error {
+	a.runMu.Lock()
+	if a.stopRuns != nil {
+		a.stopRuns()
+	}
+	a.runMu.Unlock()
+	a.runWG.Wait()
+	return a.workspace.Close()
+}
 func (a *App) migrate(ctx context.Context) error {
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
@@ -152,10 +183,12 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id,seq)`,
 		`ALTER TABLE messages ADD COLUMN IF NOT EXISTS assistant_files jsonb NOT NULL DEFAULT '[]'`,
 		`CREATE TABLE IF NOT EXISTS providers (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, name text NOT NULL, kind text NOT NULL, base_url text NOT NULL, model text NOT NULL, secret bytea NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS provider_model_choices (owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider_id text NOT NULL REFERENCES providers(id) ON DELETE CASCADE, models jsonb NOT NULL DEFAULT '[]', PRIMARY KEY(owner_id,provider_id))`,
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS memories (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 	}
+	statements = append(statements, runSchema...)
 	for _, s := range statements {
 		if _, err = tx.Exec(ctx, s); err != nil {
 			return err
@@ -169,6 +202,7 @@ func (a *App) migrate(ctx context.Context) error {
 
 func (a *App) Handler() http.Handler {
 	m := http.NewServeMux()
+	a.registerRuns(m)
 	a.registerAdmin(m)
 	a.registerUpdater(m)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +233,8 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/chats/{chat}/messages", a.auth(a.messages))
 	m.Handle("POST /api/chats/{chat}/messages", a.auth(a.stream))
 	m.Handle("GET /api/providers", a.auth(a.providers))
+	m.Handle("GET /api/providers/{id}/models", a.auth(a.providerModels))
+	m.Handle("PUT /api/providers/{id}/models", a.auth(a.providerModels))
 	m.Handle("POST /api/providers", a.auth(a.saveProvider))
 	m.Handle("GET /api/providers/{id}/pulse", a.auth(a.pulseControl))
 	m.Handle("POST /api/providers/{id}/pulse/replenish", a.auth(a.pulseControl))
@@ -212,6 +248,7 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/chats/{chat}/files", a.auth(a.files))
 	m.Handle("POST /api/chats/{chat}/files", a.auth(a.upload))
 	m.Handle("GET /api/chats/{chat}/files/{name}", a.auth(a.download))
+	m.Handle("GET /api/chats/{chat}/preview/{name}", a.auth(a.mediaPreview))
 	m.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "Not found") })
 	m.Handle("GET /", spaHandler(a.cfg.web))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -18,8 +18,9 @@ import (
 )
 
 type chat struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	LastRun *runInfo `json:"last_run,omitempty"`
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
 }
 type message struct {
 	ID        string      `json:"id"`
@@ -70,7 +71,7 @@ func (a *App) ownsChat(w http.ResponseWriter, r *http.Request, u user) (string, 
 	return c, true
 }
 func (a *App) chats(w http.ResponseWriter, r *http.Request, u user) {
-	rows, e := a.db.Query(r.Context(), `SELECT id,title FROM chats WHERE user_id=$1 ORDER BY created_at DESC LIMIT 300`, u.ID)
+	rows, e := a.db.Query(r.Context(), `SELECT c.id,c.title,COALESCE(sr.id,''),COALESCE(sr.status,''),COALESCE(sr.model,'') FROM chats c LEFT JOIN LATERAL (SELECT r.id,r.model,`+visibleRunStatus+` AS status FROM chat_runs r WHERE r.chat_id=c.id ORDER BY r.created_at DESC LIMIT 1) sr ON true WHERE c.user_id=$1 ORDER BY c.created_at DESC LIMIT 300`, u.ID)
 	if e != nil {
 		fail(w, 500, "Could not load chats")
 		return
@@ -79,9 +80,14 @@ func (a *App) chats(w http.ResponseWriter, r *http.Request, u user) {
 	list := make([]chat, 0)
 	for rows.Next() {
 		var c chat
-		if rows.Scan(&c.ID, &c.Title) != nil {
+		var run runInfo
+		if rows.Scan(&c.ID, &c.Title, &run.ID, &run.Status, &run.Model) != nil {
 			fail(w, 500, "Could not load chats")
 			return
+		}
+		if run.ID != "" {
+			run.Chat = c.ID
+			c.LastRun = &run
 		}
 		list = append(list, c)
 	}
@@ -96,6 +102,7 @@ func (a *App) createChat(w http.ResponseWriter, r *http.Request, u user) {
 	if !decode(w, r, &c) {
 		return
 	}
+	c.LastRun = nil
 	c.Title = strings.TrimSpace(c.Title)
 	if c.Title == "" {
 		c.Title = "New chat"
@@ -327,6 +334,9 @@ func (a *App) endpoint(kind, raw string) (string, error) {
 	}
 	switch kind {
 	case pulseKind:
+		if a.cfg.internalPulse && raw == composeRelay {
+			return composeRelay, nil
+		}
 		normalized, err := approvedEndpoint(raw)
 		if err != nil {
 			return "", err

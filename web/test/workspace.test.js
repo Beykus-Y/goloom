@@ -61,19 +61,13 @@ test('built workspace login, chat streaming, provider credentials, files and acc
       return json(created ? [chat] : []);
     }
     if (path === '/api/chats/chat-fixture/messages' && method === 'GET') return json([]);
-    if (path === '/api/chats/chat-fixture/messages' && method === 'POST') {
+    if (path === '/api/chats/chat-fixture/runs' && method === 'POST') {
       assert.deepEqual(JSON.parse(options.body),{content:'Example dialogue',provider_id:'fixture',model:'fixture/model'});
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(encoder.encode('event: status\ndata: {"name":"provider","state":"running"}\n\n'));
-          setTimeout(()=>{
-            files = [{name:'summary.md',size:23}];
-            controller.enqueue(encoder.encode('event: delta\ndata: {"content":"**Reply** with $x^2$"}\n\nevent: done\ndata: {}\n\n'));
-            controller.close();
-          },42);
-        }
-      });
-      return new Response(stream,{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+      return json({id:'r1',chat_id:chat.id,status:'running',model},202);
+    }
+    if(path==='/api/chats/chat-fixture/runs/r1/events?after=0'){
+      files = [{name:'summary.md',size:23}];
+      return json({run:{id:'r1',status:'done'},events:[{seq:1,name:'status',data:{name:'provider',state:'running'}},{seq:2,name:'delta',data:{content:'**Reply** with $x^2$'}},{seq:3,name:'done',data:{}}]});
     }
     if (path === '/api/git/settings') {
       if (method === 'PUT') {
@@ -389,18 +383,11 @@ test('streamed sandbox code stays inert and requires one explicit chat-scoped de
     if (path==='/api/chats') return json([{id:'active',title:'Песочница'}]);
     if (path==='/api/chats/active/files') return json([]);
     if (path==='/api/chats/active/messages' && opt.method==='GET') return json([]);
-    if (path==='/api/chats/active/messages' && opt.method==='POST') {
-      return new Response(new ReadableStream({
-        start(controller) {
-          modelStream=controller;
-          controller.enqueue(encoder.encode('event: sandbox_approval\ndata: {"id":"approval","tool":"python_exec","source":"print(\\"<img>\\")","expires_in_seconds":1}\n\n'));
-        }
-      }),{headers:{'content-type':'text/event-stream; charset=utf-8'}});
-    }
-    if (path==='/api/chats/active/sandbox-approval/approval') {
-      assert.deepEqual(JSON.parse(opt.body),{approve:true});
-      modelStream.enqueue(encoder.encode('event: sandbox_result\ndata: {"id":"approval","state":"completed","stdout":"<img>","exit_code":0,"files":[{"name":"result.txt","size":5}]}\n\nevent: done\ndata: {}\n\n'));
-      modelStream.close();
+    if(path==='/api/chats/active/runs' && opt.method==='POST')return json({id:'r1',chat_id:'active',status:'running'},202);
+    if(path==='/api/chats/active/runs/r1/events?after=0')return json({run:{id:'r1',status:'running'},events:[{seq:1,name:'sandbox_approval',data:{id:'approval',tool:'python_exec',source:'print("<img>")',expires_in_seconds:5}}]});
+    if(path==='/api/chats/active/runs/r1/events?after=1')return json({run:{id:'r1',status:modelStream?'done':'running'},events:modelStream?[{seq:2,name:'sandbox_result',data:{id:'approval',state:'completed',stdout:'<img>',exit_code:0,files:[{name:'result.txt',size:5}]}},{seq:3,name:'done',data:{}}]:[]});
+    if(path==='/api/chats/active/sandbox-approval/approval'){
+      assert.deepEqual(JSON.parse(opt.body),{approve:true});modelStream=true;
       return new Response(null,{status:204});
     }
     throw new Error('Unexpected fixture request '+path);
@@ -449,15 +436,14 @@ test('Pulse Relay setup, opt-in delegation, worker events and direct chat', asyn
     }
     if (path==='/api/providers/relay/pulse') return json({models:['gpt-6.2-sol-max'],subscriptions:1,warm:2,active_sessions:1});
     if (path==='/api/chats/active/files') return json([]);
-    if (path==='/api/chats/active/messages') {
-      if (opt.method==='GET') return json([]);
-      requests.push(JSON.parse(opt.body));
+    if (path==='/api/chats/active/messages') return json([]);
+    if (path==='/api/chats/active/runs' && opt.method==='POST'){
+      requests.push(JSON.parse(opt.body));return json({id:'r'+requests.length,chat_id:'active',model:'test',status:'running'},202);
+    }
+    if(/^\/api\/chats\/active\/runs\/r[12]\/events/.test(path)){
       const events=[
-        ['pulse',{id:'a',agent:'audit',state:'running',model:'test'}],
-        ['pulse',{id:'a',agent:'audit',state:'done',model:'test'}],
-        ['delta',{content:'Answer'}],['done',{}],
-      ];
-      return new Response(events.map(([type,data])=>'event: '+type+'\ndata: '+JSON.stringify(data)+'\n\n').join(''),{headers:{'content-type':'text/event-stream'}});
+        ['pulse',{id:'a',agent:'audit',state:'running',model:'test'}],['pulse',{id:'a',agent:'audit',state:'done',model:'test'}],['delta',{content:'Answer'}],['done',{}],
+      ];return json({run:{id:'r'+requests.length,status:'done'},events:events.map(([name,data],i)=>({seq:i+1,name,data}))});
     }
     throw new Error('Unexpected request '+path);
   },'https://workspace.example/chat/active');
@@ -505,4 +491,49 @@ test('Pulse Relay setup, opt-in delegation, worker events and direct chat', asyn
     await waitFor(()=>requests.length===2);
     assert.deepEqual(requests[1],{content:'Direct',provider_id:'relay',model:'gpt-6.2-astra-ultra'});
   } finally {if (typeof window.close==='function') window.close();}
+});
+
+
+test('PNG can be detached, sent once and reopened mid-run; a new tab only reads the journal',async()=>{
+  const files=[], messages=[], requests=[];let current=null,finished=false;
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6AvsAAAAASUVORK5CYII=','base64');
+  const fixture=async(path,opt)=>{
+    if(path==='/api/version')return json(fakeVersion);
+    if(path==='/api/me')return json(users[0]);
+    if(path==='/api/providers')return json([{id:'relay',kind:'pulse_relay',name:'Pulse',model:'fixture/vision'}]);
+    if(path==='/api/providers/relay/models')return json({models:['fixture/vision','fixture/code']});
+    if(path==='/api/chats')return json([{id:'cat',title:'Картинка',last_run:current}]);
+    if(path==='/api/chats/cat/files'&&opt.method==='POST'){let f=opt.body.get('file'),entry={name:f.name,size:f.size};files.push(entry);return json(entry,201);}
+    if(path==='/api/chats/cat/files')return json(files);
+    if(path==='/api/chats/cat/messages')return json(messages);
+    if(path==='/api/chats/cat/runs/latest')return json(current);
+    if(path==='/api/chats/cat/runs'&&opt.method==='POST'){
+      const body=JSON.parse(opt.body);requests.push(body);
+      messages.push({role:'user',content:body.content,files:files.filter(f=>body.attachments.includes(f.name))});
+      current={id:'r42',chat_id:'cat',model:body.model,status:'running'};return json(current,202);}
+    if(path.startsWith('/api/chats/cat/runs/r42/events?after=')){
+      const seq=Number(path.split('=').pop());const events=[{seq:1,name:'delta',data:{content:'Красный'}},...(finished?[{seq:2,name:'delta',data:{content:' квадрат'}},{seq:3,name:'done',data:{}}]:[])];
+      return json({run:{...current,status:finished?'done':'running'},events:events.filter(e=>e.seq>seq)});}
+    throw Error('Unhandled fixture '+path);
+  };
+  const b=browserFixture(fixture,'https://workspace.example/chat/cat');let second;
+  const paste=(w,q,name)=>{const event=new w.Event('paste',{bubbles:true});Object.defineProperty(event,'clipboardData',{value:{files:[new w.File([png],name,{type:'image/png'})],getData:()=>''}});q('#prompt').dispatchEvent(event);};
+  try{
+    b.window.eval(await buildClient());await waitFor(()=>b.q('#send')&&!b.q('#send').disabled);
+    await waitFor(()=>b.q('#provider-models option[value="fixture/code"]'));
+    paste(b.window,b.q,'exclude.png');await waitFor(()=>b.q('[aria-label="Открепить exclude.png"]')&&!b.q('#send').disabled);
+    b.q('[aria-label="Открепить exclude.png"]').click();assert.ok(b.q('#composer-files').hidden);
+    paste(b.window,b.q,'tiny.png');await waitFor(()=>b.q('[aria-label="Открепить tiny.png"]')&&!b.q('#send').disabled);
+    b.q('#prompt').value='Что видно?';b.q('.composer').requestSubmit();
+    assert.ok(b.q('#composer-files').hidden);
+    await waitFor(()=>b.q('.assistant .message-body')?.textContent.trim()==='Красный');
+    assert.deepEqual(requests[0].attachments,['tiny.png']);
+    assert.equal(b.q('.user img').getAttribute('src'),'/api/chats/cat/preview/tiny.png');
+    b.window.dispatchEvent(new b.window.Event('pagehide'));if(typeof b.window.close==='function')b.window.close();
+    second=browserFixture(fixture,'https://workspace.example/chat/cat');second.window.eval(await buildClient());
+    await waitFor(()=>second.q('.assistant .message-body')?.textContent.trim()==='Красный');
+    assert.equal(second.q('.user img').getAttribute('src'),'/api/chats/cat/preview/tiny.png');assert.ok(second.q('#composer-files').hidden);
+    finished=true;await waitFor(()=>second.q('.assistant .message-body')?.textContent.trim()==='Красный квадрат');
+    assert.equal(requests.length,1);assert.equal(second.q('.run-badge').dataset.status,'done');
+  }finally{if(typeof b.window.close==='function')b.window.close();if(typeof second?.window.close==='function')second.window.close();}
 });

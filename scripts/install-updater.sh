@@ -8,7 +8,7 @@ path=$(pwd -P)
 [[ "$(git branch --show-current)" == main ]] || { echo "Install from the dedicated main checkout." >&2; exit 1; }
 compose=${GOLOOM_UPDATER_COMPOSE_FILE:-docker-compose.yml:compose.updater.yml}
 case "$compose" in
-  docker-compose.yml:compose.updater.yml|docker-compose.yml:compose.sandbox.yml:compose.updater.yml) ;;
+  docker-compose.yml:compose.updater.yml|docker-compose.yml:compose.sandbox.yml:compose.updater.yml|docker-compose.yml:compose.pulse-client.yml:compose.updater.yml|docker-compose.yml:compose.sandbox.yml:compose.pulse-client.yml:compose.updater.yml) ;;
   *) echo "Unsupported Compose file list. Configure custom service overrides manually." >&2; exit 1 ;;
 esac
 systemctl --user show-environment >/dev/null

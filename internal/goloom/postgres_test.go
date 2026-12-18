@@ -256,7 +256,7 @@ type fixtureTransport struct {
 }
 
 func (t fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	request, e := http.NewRequestWithContext(r.Context(), r.Method, t.origin+r.URL.Path, r.Body)
+	request, e := http.NewRequestWithContext(r.Context(), r.Method, t.origin+r.URL.RequestURI(), r.Body)
 	if e != nil {
 		return nil, e
 	}

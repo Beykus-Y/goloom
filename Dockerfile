@@ -16,7 +16,7 @@ RUN case "$GOLOOM_BUILD_COMMIT" in *[!0-9a-f]* ) test "$GOLOOM_BUILD_COMMIT" = u
     CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/Beykus-Y/goloom/internal/goloom.buildCommit=$GOLOOM_BUILD_COMMIT" -o /goloom ./cmd/goloom
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir -p /app/workspaces && chown 10001:10001 /app/workspaces
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg && rm -rf /var/lib/apt/lists/* && mkdir -p /app/workspaces && chown 10001:10001 /app/workspaces
 WORKDIR /app
 COPY --from=backend /goloom /usr/local/bin/goloom
 COPY --from=frontend /src/web/dist /app/web/dist

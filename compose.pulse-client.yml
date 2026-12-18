@@ -1,0 +1,10 @@
+# Optional; start compose.pulse.yml first. Only the app joins the relay network.
+services:
+  goloom:
+    environment:
+      GOLOOM_INTERNAL_PULSE: "true"
+    networks: [default, goloom-pulse]
+networks:
+  goloom-pulse:
+    external: true
+    name: goloom-pulse_default
