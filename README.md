@@ -43,6 +43,16 @@ Custom provider URLs accept public domains and public IPv4/IPv6 addresses, inclu
 
 The built-in Alibaba provider uses `https://coding-intl.dashscope.aliyuncs.com/v1` unless the operator sets `ALIBABA_TOKEN_PLAN_BASE_URL`. For Singapore Token Plan set it to `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`. After changing the endpoint, edit the provider and re-enter the matching key. Existing saved keys stay bound to the previous endpoint. Token Plan and Coding Plan are not interchangeable. Check [Alibaba's plan terms and endpoints](https://www.alibabacloud.com/help/en/model-studio/base-url). Alibaba and Pulse Relay providers cannot be granted to other accounts. A granted provider can consume the owner's quota, so grant only to trusted users.
 
+## One-command deployment refresh
+
+Run this once in your **existing** dedicated deployment checkout after upgrading to a version that includes `run.sh`:
+
+```bash
+git pull --ff-only origin main && ./run.sh
+```
+
+Later, just run `./run.sh`. It fast-forwards `main`, rebuilds the app and installed optional services, then starts them. Docker build cache is retained. The managed sandbox refreshes its pinned worker and broker using the already configured rootless daemon; a local Relay with `.env.pulse` is rebuilt too. The script reuses the existing Compose project, env files and overlays, so database, workspace and Relay volumes are not removed. An external Relay is left alone. It never installs services, resets Git or regenerates credentials. If your Compose version does not record extra dotenv paths, set `GOLOOM_RUN_EXTRA_ENV_FILES=/path/first.env:/path/second.env`. For the legacy host-managed sandbox layout, keep using [the dedicated setup](docs/SANDBOX.md).
+
 ## Automatic updates and rollback
 
 After the first successful deployment, optionally schedule `scripts/update.sh` under the **same deploy account** via cron or a systemd user timer. Start it in the dedicated `main` checkout. It locks against overlapping runs, checks that the checkout is clean, fetches `origin/main`, and does nothing when unchanged. It tags the exact running image as `goloom:prev`, fast-forwards to the fetched head, rebuilds GoLoom locally, rebuilds the sandbox image only when files under `sandbox/` changed, and checks `/healthz` for up to 15 seconds. On failure it restores the prior checkout and image, starts the previous service and checks health again. Set the same `COMPOSE_FILE` for the updater as for initial deployment if using optional Compose overrides.

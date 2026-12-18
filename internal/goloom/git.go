@@ -49,6 +49,8 @@ type gitState struct {
 	Isolated                                    bool
 	WorkflowMode, WorkflowBase, WorkflowPending string
 	WorkflowBranches                            []string
+	AutoIssues                                  bool
+	IssueDraft                                  *issueDraft
 }
 type gitChange struct {
 	Name     string `json:"name"`
@@ -361,7 +363,7 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	s := gitState{ChatID: c}
 	var raw []byte
-	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest,isolated, workflow_mode,workflow_base,workflow_branches,workflow_pending FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw, &s.Isolated, &s.WorkflowMode, &s.WorkflowBase, &s.WorkflowBranches, &s.WorkflowPending)
+	e := a.db.QueryRow(ctx, `SELECT repo,branch,head,manifest,isolated, workflow_mode,workflow_base,workflow_branches,workflow_pending,workflow_auto_issues,issue_draft FROM git_workspaces WHERE user_id=$1 AND chat_id=$2`, u.ID, c).Scan(&s.Repo, &s.Branch, &s.Head, &raw, &s.Isolated, &s.WorkflowMode, &s.WorkflowBase, &s.WorkflowBranches, &s.WorkflowPending, &s.AutoIssues, &s.IssueDraft)
 	if e != nil {
 		return s, e
 	}

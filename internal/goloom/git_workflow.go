@@ -46,10 +46,11 @@ type workflowInput struct {
 	Confirm bool   `json:"confirm,omitempty"`
 }
 type workflowGrant struct {
-	Repo    string `json:"repo"`
-	Mode    string `json:"mode"`
-	Confirm bool   `json:"confirm"`
-	Ack     bool   `json:"ack_pending"`
+	Repo       string `json:"repo"`
+	Mode       string `json:"mode"`
+	Confirm    bool   `json:"confirm"`
+	Ack        bool   `json:"ack_pending"`
+	AutoIssues bool   `json:"auto_create_issues"`
 }
 
 func branchPrefix(chat string) string { return "goloom/" + chat[:min(len(chat), 8)] + "/" }
@@ -82,7 +83,7 @@ func (a *App) workflowInfo(ctx context.Context, u user, s gitState) (map[string]
 	if bs == nil {
 		bs = []string{}
 	}
-	return map[string]any{"repo": s.Repo, "branch": s.Branch, "sha": s.Head, "base": base, "feature_branch": feature, "branch_prefix": branchPrefix(s.ChatID), "owned_branches": bs, "mode": mode, "enabled": mode != "off" && a.workflowRepo(s.Repo), "has_key": has, "pending": s.WorkflowPending}, nil
+	return map[string]any{"repo": s.Repo, "branch": s.Branch, "sha": s.Head, "base": base, "feature_branch": feature, "branch_prefix": branchPrefix(s.ChatID), "owned_branches": bs, "mode": mode, "enabled": mode != "off" && a.workflowRepo(s.Repo), "has_key": has, "pending": s.WorkflowPending, "auto_create_issues": s.AutoIssues && mode == "auto", "issue_draft": s.IssueDraft, "issue_draft_id": s.IssueDraft.digest()}, nil
 }
 
 func (a *App) gitWorkflowHTTP(w http.ResponseWriter, r *http.Request, u user) {
@@ -126,7 +127,11 @@ func (a *App) gitWorkflowHTTP(w http.ResponseWriter, r *http.Request, u user) {
 			if g.Ack {
 				s.WorkflowPending = ""
 			}
-			tag, err := a.db.Exec(ctx, `UPDATE git_workspaces SET workflow_mode=$1,workflow_base=$2,workflow_pending=$3 WHERE user_id=$4 AND chat_id=$5 AND repo=$6 AND workflow_pending=$7`, g.Mode, s.WorkflowBase, s.WorkflowPending, u.ID, chat, s.Repo, oldPending)
+			s.AutoIssues = g.Mode == "auto" && g.AutoIssues
+			if g.Mode == "off" {
+				s.IssueDraft = nil
+			}
+			tag, err := a.db.Exec(ctx, `UPDATE git_workspaces SET workflow_auto_issues=$8, issue_draft=CASE WHEN $1='off' THEN NULL ELSE issue_draft END, workflow_mode=$1,workflow_base=$2,workflow_pending=$3 WHERE user_id=$4 AND chat_id=$5 AND repo=$6 AND workflow_pending=$7`, g.Mode, s.WorkflowBase, s.WorkflowPending, u.ID, chat, s.Repo, oldPending, s.AutoIssues)
 			if err != nil || tag.RowsAffected() != 1 {
 				problem = we(409, "STATE_CHANGED", "Workspace changed; reload settings")
 				break
@@ -139,7 +144,11 @@ func (a *App) gitWorkflowHTTP(w http.ResponseWriter, r *http.Request, u user) {
 		if !decode(w, r, &in) {
 			return
 		}
-		out, problem = a.runGitWorkflow(ctx, u, s, in, true)
+		if in.Action == "discard_issue_draft" {
+			out, problem = a.discardIssueDraft(ctx, u, s, in)
+		} else {
+			out, problem = a.runGitWorkflow(ctx, u, s, in, true)
+		}
 	}
 	if problem != nil {
 		reply(w, problem.status, problem)
@@ -155,7 +164,7 @@ func allowedBody(s string) bool {
 }
 func workflowAction(s string) bool {
 	switch s {
-	case "workflow", "branches", "prs", "pr_view", "pr_files", "create_branch", "switch_branch", "push", "open_pr", "ready_pr", "review_pr", "merge_pr":
+	case "issues", "issue_view", "create_issue", "workflow", "branches", "prs", "pr_view", "pr_files", "create_branch", "switch_branch", "push", "open_pr", "ready_pr", "review_pr", "merge_pr":
 		return true
 	}
 	return false
@@ -239,7 +248,7 @@ func (a *App) featureCheck(ctx context.Context, s gitState) *gitWorkflowErr {
 // after GitHub accepts it, do not repeat it, even across a process restart.
 func (a *App) remoteWrite(ctx context.Context, u user, s gitState, action string, mutate func() (any, error)) (any, *gitWorkflowErr) {
 	marker := action + ":" + id()
-	tag, e := a.db.Exec(ctx, `UPDATE git_workspaces SET workflow_pending=$1 WHERE user_id=$2 AND chat_id=$3 AND repo=$4 AND branch=$5 AND head=$6 AND workflow_mode=$7 AND workflow_pending=''`, marker, u.ID, s.ChatID, s.Repo, s.Branch, s.Head, s.WorkflowMode)
+	tag, e := a.db.Exec(ctx, `UPDATE git_workspaces SET workflow_pending=$1 WHERE user_id=$2 AND chat_id=$3 AND repo=$4 AND branch=$5 AND head=$6 AND workflow_mode=$7 AND workflow_auto_issues=$8 AND workflow_pending=''`, marker, u.ID, s.ChatID, s.Repo, s.Branch, s.Head, s.WorkflowMode, s.AutoIssues)
 	if e != nil || tag.RowsAffected() != 1 {
 		return nil, we(409, "RECONCILE_FIRST", "Workspace changed or a previous GitHub write needs reconciliation")
 	}
@@ -261,7 +270,7 @@ func (a *App) remoteWrite(ctx context.Context, u user, s gitState, action string
 		}
 		return result, nil
 	}
-	return nil, we(409, "RECONCILE_FIRST", "GitHub write outcome needs reconciliation. Check branches, PRs and commits before clearing the pending operation; do not retry automatically.")
+	return nil, we(409, "RECONCILE_FIRST", "GitHub write outcome needs reconciliation. Check branches, PRs, issues and commits before clearing the pending operation; do not retry automatically.")
 }
 
 func (a *App) runGitWorkflow(ctx context.Context, u user, s gitState, in workflowInput, human bool) (any, *gitWorkflowErr) {
@@ -283,6 +292,8 @@ func (a *App) runGitWorkflow(ctx context.Context, u user, s gitState, in workflo
 	}
 	query := "?per_page=25&page=" + strconv.Itoa(in.Page)
 	switch in.Action {
+	case "issues", "issue_view":
+		return a.readIssues(ctx, s, in)
 	case "branches":
 		var rows []workflowBranch
 		if e := a.gitJSON(ctx, "", "GET", path+"/branches"+query, nil, &rows); e != nil {
@@ -359,6 +370,9 @@ func (a *App) runGitWorkflow(ctx context.Context, u user, s gitState, in workflo
 	}
 	if !s.Isolated || !a.workflowRepo(s.Repo) || (s.WorkflowMode != "manual" && s.WorkflowMode != "auto") {
 		return nil, we(403, "GRANT_REQUIRED", "Enable GitHub workflow for this repository in the chat's GitHub panel")
+	}
+	if in.Action == "create_issue" {
+		return a.createIssue(ctx, u, s, in, human)
 	}
 	if !human && (in.Confirm || s.WorkflowMode != "auto" || in.Action == "ready_pr" || in.Action == "review_pr" || in.Action == "merge_pr") || human && !in.Confirm {
 		return nil, we(403, "HUMAN_CONFIRMATION_REQUIRED", "Have the user review and confirm this operation in the GitHub panel")

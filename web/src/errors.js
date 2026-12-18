@@ -78,6 +78,7 @@ const PROVIDER_TEXT = {
   'Provider stream was interrupted':'Связь с провайдером прервалась. Попробуйте снова.',
   'Provider did not complete the response':'Провайдер не закончил ответ. Попробуйте снова.',
   'Response too long':'Ответ модели превышает допустимый размер.',
+  'Provider sent a tool index outside a 16-call batch':'Провайдер прислал некорректный номер инструмента или больше 16 инструментов в одном пакете.',
   'Tool-call limit reached':'Модель достигла лимита вызовов инструментов. Попробуйте разбить задачу на части.',
   'Could not save model response':'Ответ модели получен, но GoLoom не смог его сохранить.',
 };

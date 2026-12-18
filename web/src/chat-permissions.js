@@ -64,10 +64,11 @@ export function mountSandboxPreferences(root,id) {
 
 export function mountGitWorkflow(root,chat,status,workflow,onChange) {
   const repo=status.repo, endpoint=routes(chat)+'/git/workflow';
-  root.innerHTML=`<details class="git-workflow"><summary>Ветки, pull request и права агента</summary>
+  root.innerHTML=`<details class="git-workflow"><summary>Ветки, PR, Issues и права агента</summary>
     <p data-identity class="muted"></p><form class="settings-form workflow-grant"><label>Запись на GitHub для этого чата
       <select name="mode"><option value="off">Запрещена</option><option value="manual">По подтверждению</option><option value="auto">Автоматически в рабочих ветках</option></select></label>
       <small class="muted">Автоматически: создать рабочую ветку, отправить в неё коммит и открыть черновик PR. Отзыв и слияние PR подтверждаются отдельно. Чтобы отозвать доступ, выберите «Запрещена» и сохраните.</small>
+      <label class="git-confirm"><input type="checkbox" name="autoIssues">Создавать Issues по моим заданиям без отдельного подтверждения в этом чате</label>
       <div><button type="submit" class="button">Сохранить доступ</button></div></form>
     <div data-commands></div><p class="feedback" role="status"></p><div data-results></div></details>`;
   const sel=s=>root.querySelector(s), form=sel('form'), commands=sel('[data-commands]'), results=sel('[data-results]'), msg=sel('.feedback'), details=sel('details');
@@ -75,6 +76,10 @@ export function mountGitWorkflow(root,chat,status,workflow,onChange) {
   const grant=workflow.mode, modes={off:'запрещена',manual:'по подтверждению',auto:'автоматически в рабочих ветках'};
   sel('[data-identity]').textContent=repo+' · '+workflow.branch+' · запись: '+(modes[grant]??'неизвестно');
   form.elements.mode.value=grant;for(const opt of form.elements.mode.options)if(opt.value!=='off'&&!workflow.has_key)opt.disabled=true;
+  const issueOpt=form.elements.autoIssues;
+  issueOpt.checked=workflow.auto_create_issues===true;
+  const syncOpt=()=>{issueOpt.disabled=form.elements.mode.value!=='auto'||!workflow.has_key;if(issueOpt.disabled)issueOpt.checked=false;};
+  form.elements.mode.onchange=syncOpt;syncOpt();
   const healthy=workflow.has_key&&workflow.enabled===true&&['manual','auto'].includes(grant)&&!workflow.pending;
   let busy=false;
   async function request(work,done) {
@@ -86,21 +91,22 @@ export function mountGitWorkflow(root,chat,status,workflow,onChange) {
   function op(body,done){return request(()=>api(endpoint,{method:'POST',body}),done);}
   function updateGrant(mode,ack=false){
     const words=mode==='off'?'Запретить дальнейшие операции записи':('Разрешить запись: '+modes[mode]);
-    if(!window.confirm(words+' для '+repo+' только в этом чате?'+(ack?' Подтвердите, что результат предыдущей операции проверен на GitHub.':'')))return;
-    void request(()=>api(endpoint,{method:'PUT',body:{repo,mode,confirm:true,...(ack?{ack_pending:true}:{})}}),()=>onChange('Доступ к репозиторию обновлён.'));
+    const autoIssues=mode==='auto'&&issueOpt.checked;
+    if(!window.confirm(words+(autoIssues?' (в том числе публиковать Issues по вашим заданиям)':'')+' для '+repo+' только в этом чате?'+(ack?' Подтвердите, что результат предыдущей операции проверен на GitHub.':'')))return;
+    void request(()=>api(endpoint,{method:'PUT',body:{repo,mode,auto_create_issues:autoIssues,confirm:true,...(ack?{ack_pending:true}:{})}}),()=>onChange('Доступ к репозиторию обновлён.'));
   }
-  form.onsubmit=e=>{e.preventDefault();if(!busy&&form.elements.mode.value!==grant)updateGrant(form.elements.mode.value);};
+  form.onsubmit=e=>{e.preventDefault();if(!busy&&(form.elements.mode.value!==grant || issueOpt.checked!==(workflow.auto_create_issues===true)))updateGrant(form.elements.mode.value);};
   if(!workflow.has_key)form.append(node('p','Для записи добавьте токен в настройках Git. Читать публичный репозиторий можно без токена.','muted'));
-  if(workflow.pending){const p=node('p','Предыдущая операция не подтверждена сервером. Проверьте ветку или PR на GitHub; до проверки запись остановлена.','feedback');form.append(p,action('Результат проверен на GitHub',()=>updateGrant(form.elements.mode.value,true)));}
+  if(workflow.pending){const p=node('p','Предыдущая операция не подтверждена сервером. Проверьте ветку, PR или Issue на GitHub; до проверки запись остановлена.','feedback');form.append(p,action('Результат проверен на GitHub',()=>updateGrant(form.elements.mode.value,true)));}
   function write(description,body,done){
     if(!healthy||busy||!window.confirm(description+'\nРепозиторий: '+repo+'\nHEAD: '+body.expected_head))return;
     void op({...body,confirm:true},done);
   }
   const browse=node('div',null,'file-actions');commands.append(browse);
-  browse.append(action('Список веток',()=>list('branches',1)),action('Список PR',()=>list('prs',1)));
+  browse.append(action('Список веток',()=>list('branches',1)),action('Список PR',()=>list('prs',1)),action('Список Issues',()=>list('issues',1)));
   function list(what,page) {
     return op({action:what,page},r=>{
-      results.replaceChildren(node('h4',(what==='branches'?'Ветки':'Pull request')+' · стр. '+page));
+      results.replaceChildren(node('h4',({branches:'Ветки',prs:'Pull request',issues:'Открытые Issues'}[what])+' · стр. '+page));
       const items=r?.[what]??[];if(!items.length)results.append(node('p','На этой странице записей нет.','muted'));
       const ul=node('ul',null,'file-list');results.append(ul);
       for(const row of items){
@@ -111,11 +117,12 @@ export function mountGitWorkflow(root,chat,status,workflow,onChange) {
             li.append(action('Переключиться',()=>write('Переключить чистую копию с '+workflow.branch+' на '+row.name+' @ '+row.sha+'?',{action:'switch_branch',branch:row.name,expected_head:workflow.sha,target_head:row.sha},()=>onChange('Рабочая ветка: '+row.name+'.'))));
           }
         }
+        else if(what==='issues')li.append(action('#'+row.number+' · '+row.title,()=>op({action:'issue_view',number:row.number},r=>showIssue(r.issue))));
         else li.append(action('#'+row.number+' · '+row.title,()=>viewPR(row.number)),node('small',row.draft?'Черновик':row.state,'muted'));
       }
       const links=node('div',null,'file-actions');results.append(links);
       if(page>1)links.append(action('← Предыдущая',()=>list(what,page-1)));
-      if(items.length>=25&&page<100)links.append(action('Следующая →',()=>list(what,page+1)));
+      if((what==='issues'?r.may_have_more:items.length>=25)&&page<100)links.append(action('Следующая →',()=>list(what,page+1)));
     });
   }
   function formFor(parent,title,html,fn) {
@@ -132,6 +139,23 @@ export function mountGitWorkflow(root,chat,status,workflow,onChange) {
       const title=f.elements.title.value.trim();if(!title)return;
       write('Открыть черновик PR «'+title+'»: '+workflow.branch+' → '+workflow.base+'?',{action:'open_pr',title,body:f.elements.body.value,expected_head:workflow.sha},r=>{if(r.pr)showPR(r.pr);else onChange('Черновик PR создан.');});
     });
+  }
+  function showIssue(issue){
+    if(!issue||!Number.isSafeInteger(issue.number)||issue.number<1)return;
+    const link=node('a','#'+issue.number+' · '+issue.title);
+    link.href='https://github.com/'+repo.split('/').map(encodeURIComponent).join('/')+'/issues/'+issue.number;link.target='_blank';link.rel='noopener noreferrer';
+    results.replaceChildren(link,node('p',issue.state==='open'?'Открыто':'Закрыто','muted'));
+    if(issue.body)results.append(node('pre',issue.body+(issue.truncated?'…':'')));
+  }
+  if(healthy&&workflow.sha){
+    const draft=workflow.issue_draft, draftId=workflow.issue_draft_id||'';
+    const f=formFor(commands,draft?'Проверить черновик Issue от агента':'Создать Issue','<label>Заголовок Issue <input name="issueTitle" required maxlength="240"></label><label>Описание <textarea name="issueBody" rows="4" maxlength="6000"></textarea></label><small class="muted">Для публикации у токена должно быть разрешение Issues: write.</small><button class="button" type="submit">Опубликовать Issue</button>',()=>{
+      const title=f.elements.issueTitle.value.trim(),body=f.elements.issueBody.value;
+      if(!title)return;
+      write('Опубликовать на GitHub Issue «'+title+'»?\n'+body,{action:'create_issue',title,body,expected_head:workflow.sha,...(draftId?{preview_id:draftId}:{})},r=>{if(r?.issue?.url){f.elements.issueTitle.value='';f.elements.issueBody.value='';if(draft)return onChange('Issue #'+r.issue.number+' опубликовано: '+r.issue.url);showIssue(r.issue);}});
+    });
+    if(draft){f.closest('details').open=true; f.elements.issueTitle.value=draft.title;f.elements.issueBody.value=draft.body;
+      f.append(action('Отклонить черновик',()=>{if(!busy&&window.confirm('Удалить локальный черновик Issue «'+draft.title+'»? На GitHub ничего не изменится.'))op({action:'discard_issue_draft',preview_id:draftId,confirm:true},()=>onChange('Черновик удалён.'));}));}
   }
   function viewPR(number){return op({action:'pr_view',number},r=>showPR(r.pr));}
   function showPR(pr){

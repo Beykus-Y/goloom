@@ -56,6 +56,14 @@ const serve=async()=>{
     assert.equal(check.cwd,'/workspace');
     assert.equal(check.files[0].name,'check.txt');
   }
+  const batch=await app.scheduler.invokeClientTool({
+    taskId:job.taskId,requestId:'wide-batch',
+    calls:Array.from({length:16},()=>({name:'workspace_info',args:{}})),
+  },direct);
+  assert.equal(batch.state,'completed');
+  assert.equal(batch.results.length,16);
+  assert.equal(new Set(batch.results.map(r=>r.callId)).size,16);
+  for(const item of batch.results) assert.equal(JSON.parse(item.result).files[0].name,'check.txt');
   app.scheduler.deliverWork({taskId:job.taskId,text:'verified edit'},direct);
   const skillsWorker={openaiSession:'simulated-skills',windowId:'skills'};
   const inv=await app.scheduler.waitForWork({...spec,agentName:'pr_warm_skills'},skillsWorker);
@@ -77,7 +85,7 @@ try {
   const counts=app.telemetry.snapshot().summaryByMode;
   assert.equal(counts.warm_pool.completed,3);
   assert.equal(counts.hot_session.completed,1);
-  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → literal search → apply_diff → read and actual skill output from the workspace through GoLoom.');
+  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → literal search → apply_diff → read and a full 16-tool batch and actual skill output from the workspace through GoLoom.');
 } finally {
   app.scheduler.close();
   server.close();

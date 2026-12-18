@@ -688,7 +688,7 @@ test('ordinary member opens installed Skills from Settings, reads sanitized Mark
 test('chat tool controls persist opt-in, revert, and review exact Git refs through the built app',async()=>{
   const id='policy-ci',base='main',prefix='goloom/policy-c/',repo='demo/project',head='a'.repeat(40),other='b'.repeat(40);
   const chat='/api/chats/'+id,git=chat+'/git',saves=[],posts=[],prompts=[];
-  let sandbox={approval:'confirm',network:'offline',artifacts:[]},catalog=true,accept=false,mode='off',branch=base,feature='',draft=true;
+  let sandbox={approval:'confirm',network:'offline',artifacts:[]},catalog=true,accept=false,mode='off',branch=base,feature='',draft=true,issueAuto=false,issueDraft=null;
   const pr={number:4,title:'Новая функция',head:prefix+'fix',base,sha:head,state:'open',can_manage:true};
   const b=browserFixture(async(path,opt)=>{
     if(path==='/api/version')return json(fakeVersion);
@@ -704,11 +704,14 @@ test('chat tool controls persist opt-in, revert, and review exact Git refs throu
     if(path==='/api/git/settings')return json({enabled:true,public_read:true,has_key:true});
     if(path===git+'/status')return json({repo,branch,expected_head:head,changes:[],can_write:branch===feature,preview_id:'ok'});
     if(path===git+'/workflow'){
-      const state=()=>({repo,branch,sha:head,base,mode,enabled:mode!=='off',has_key:true,branch_prefix:prefix,owned_branches:feature?[feature]:[],feature_branch:branch===feature?feature:''});
+      const state=()=>({repo,branch,sha:head,issue_draft:issueDraft,issue_draft_id:issueDraft?'draft-x':'',auto_create_issues:issueAuto,base,mode,enabled:mode!=='off',has_key:true,branch_prefix:prefix,owned_branches:feature?[feature]:[],feature_branch:branch===feature?feature:''});
       if(opt.method==='GET')return json(state());
       const body=JSON.parse(opt.body);
-      if(opt.method==='PUT'){assert.equal(body.repo,repo);assert.equal(body.confirm,true);mode=body.mode;return json(state());}
+      if(opt.method==='PUT'){assert.equal(body.repo,repo);assert.equal(body.confirm,true);mode=body.mode;issueAuto=body.auto_create_issues;return json(state());}
       posts.push(body);
+      if(body.action==='create_issue'){issueDraft=null;return json({published:true,issue:{number:8,title:body.title,state:'open',url:'https://github.com/'+repo+'/issues/8'}});}
+      if(body.action==='issues')return json({issues:[{number:8,title:'Сбой 504'}],may_have_more:false});
+      if(body.action==='issue_view')return json({issue:{number:8,title:'Сбой 504',body:'<img src=x onerror=alert(1)>',state:'open'}});
       if(body.action==='branches')return json({branches:[{name:base,sha:other,protected:true},{name:prefix+'unowned',sha:head}]});
       if(body.action==='create_branch'){feature=branch=body.branch;return json({branch,sha:head});}
       if(body.action==='switch_branch'){branch=body.branch;return json({branch,sha:other});}
@@ -767,6 +770,15 @@ test('chat tool controls persist opt-in, revert, and review exact Git refs throu
     btn('Список веток').click();await waitFor(()=>btn('Переключиться'));assert.equal(all('button').filter(x=>x.textContent==='Переключиться').length,1);
     btn('Переключиться').click();await waitFor(()=>q('.git-panel>.feedback').textContent.includes('Рабочая ветка'));
     assert.deepEqual(posts.at(-1),{action:'switch_branch',branch:base,target_head:other,expected_head:head,confirm:true});
+    g=forms();assert.equal(g.elements.autoIssues.checked,false);g.elements.autoIssues.checked=true;g.requestSubmit();
+    await waitFor(()=>forms()!==g&&forms()?.elements.autoIssues.checked);assert.equal(issueAuto,true);
+    g=forms();g.elements.autoIssues.checked=false;issueDraft={title:'Сбой 504',body:'Журнал задачи'};
+    g.requestSubmit();await waitFor(()=>forms()!==g&&q('input[name=issueTitle]')?.value==='Сбой 504');assert.equal(issueAuto,false);
+    let issue=q('input[name=issueTitle]').form;accept=false;issue.requestSubmit();assert.equal(posts.at(-1).action,'switch_branch');
+    accept=true;issue.requestSubmit();await waitFor(()=>q('.git-panel>.feedback').textContent.includes('Issue #8'));
+    assert.deepEqual(posts.at(-1),{action:'create_issue',title:'Сбой 504',body:'Журнал задачи',expected_head:head,preview_id:'draft-x',confirm:true});
+    btn('Список Issues').click();await waitFor(()=>btn('#8 · Сбой 504'));btn('#8 · Сбой 504').click();
+    await waitFor(()=>q('[data-results] pre')?.textContent.includes('<img'));assert.equal(q('[data-results] img'),null);assert.match(q('[data-results] a').href,/demo\/project\/issues\/8$/);
     g=forms();g.elements.mode.value='off';g.requestSubmit();await waitFor(()=>forms()!==g&&forms()?.elements.mode.value==='off');assert.equal(btn('Создать и переключиться'),undefined);
   }finally{if(typeof window.close==="function")window.close();}
 });

@@ -204,6 +204,7 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
 		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS isolated boolean NOT NULL DEFAULT false`,
 		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS workflow_mode text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_base text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_branches text[] NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS workflow_pending text NOT NULL DEFAULT ''`,
+		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS workflow_auto_issues boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS issue_draft jsonb`,
 		`CREATE TABLE IF NOT EXISTS git_source_edits(chat_id text NOT NULL REFERENCES git_workspaces(chat_id) ON DELETE CASCADE,path text NOT NULL,base_blob text NOT NULL,body bytea NOT NULL CHECK(octet_length(body)<=262144),PRIMARY KEY(chat_id,path))`,
 		`CREATE TABLE IF NOT EXISTS memories (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 	}

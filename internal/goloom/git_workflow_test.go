@@ -159,7 +159,7 @@ func TestPostgresGitWorkflowEndToEnd(t *testing.T) {
 	}
 	grant := func(mode string, ack bool, status int) {
 		t.Helper()
-		apiAccess(t, h, "PUT", route+"/workflow", args(workflowGrant{"FIXTURE/Example", mode, true, ack}), ck, status)
+		apiAccess(t, h, "PUT", route+"/workflow", args(workflowGrant{Repo: "FIXTURE/Example", Mode: mode, Confirm: true, Ack: ack}), ck, status)
 	}
 	apiAccess(t, h, "GET", route+"/workflow", "", ck, 404)
 	tool("repo_open", `{"repo":"Fixture/Example","ref":"main"}`, gh.head)
@@ -167,7 +167,7 @@ func TestPostgresGitWorkflowEndToEnd(t *testing.T) {
 	mk := workflowInput{Action: "create_branch", Branch: feat, Head: gh.head}
 	wf(mk, "GRANT_REQUIRED")
 	other := apiAccess(t, h, "POST", "/api/auth/register", loginBody("other_wf@example.test", ""), nil, 201)
-	apiAccess(t, h, "PUT", route+"/workflow", args(workflowGrant{gh.repo, "auto", true, false}), other.Result().Cookies()[0], 404)
+	apiAccess(t, h, "PUT", route+"/workflow", args(workflowGrant{Repo: gh.repo, Mode: "auto", Confirm: true}), other.Result().Cookies()[0], 404)
 	grant("manual", false, 200)
 	wf(mk, "HUMAN_CONFIRMATION_REQUIRED")
 	grant("auto", false, 200)

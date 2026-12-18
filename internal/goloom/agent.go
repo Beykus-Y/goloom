@@ -888,8 +888,10 @@ func readCompletionWithMedia(body io.Reader, delta func(string) error, audit *me
 			}
 		}
 		for _, tc := range d.Delta.Calls {
-			if tc.Index < 0 || tc.Index >= 8 {
-				return m, errors.New("Invalid tool index")
+			// Pulse Relay's MCP invoke_client_tool accepts 16 items in one batch
+			// and streams a dense, zero-based index for each item.
+			if tc.Index < 0 || tc.Index >= 16 {
+				return m, errors.New("Provider sent a tool index outside a 16-call batch")
 			}
 			old := calls[tc.Index]
 			if tc.ID != "" {
