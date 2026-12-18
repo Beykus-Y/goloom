@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {JSDOM} from 'jsdom';
 import {readEvents, api, ApiError} from '../src/api.js';
+import {providerError,errorText} from "../src/errors.js";
 import {markdownRenderer} from '../src/markdown.js';
 
 const encoder = new TextEncoder();
@@ -20,7 +21,7 @@ test('SSE handles sliced CRLF, multiple data lines, comments, and UTF-8 bytes', 
 });
 test('SSE rejects a truncated response and never dispatches an incomplete event', async () => {
   const events = [];
-  await assert.rejects(readEvents(from(['event: delta\ndata: {"content":"incomplete"}']),(type)=>events.push(type)),/ended before completion/);
+  await assert.rejects(readEvents(from(['event: delta\ndata: {"content":"incomplete"}']),(type)=>events.push(type)),/поток ответа прервался/i);
   assert.deepEqual(events,[]);
 });
 test('SSE rejects a malformed data payload', async () => {
@@ -28,7 +29,7 @@ test('SSE rejects a malformed data payload', async () => {
 });
 test('SSE requires HTTP success and explicit stream MIME type', async t => {
   t.mock.method(globalThis,'fetch',async () => new Response('oops',{headers:{'content-type':'text/plain'}}));
-  await assert.rejects(api('/fixture',{method:'POST',stream:true}),e=>e instanceof ApiError && /event stream/.test(e.message));
+  await assert.rejects(api('/fixture',{method:'POST',stream:true}),e=>e instanceof ApiError && /поток ответа/i.test(e.message));
 });
 test('mutation sets browser cookie + CSRF request semantics without leaking secrets in URL', async t => {
   let request;
@@ -74,4 +75,11 @@ test('Markdown allows common highlighted syntax, inline math and display KaTeX, 
   assert.ok(doc.querySelector('.katex math'));
   assert.ok(doc.querySelector('.katex-display .mfrac'));
   assert.equal(doc.querySelectorAll('a').length,0);
+});
+
+test('provider failures have actionable Russian guidance and hide arbitrary upstream messages', () => {
+  assert.match(providerError({error:'Model provider returned HTTP 401'}),/API-ключ/);
+  assert.match(providerError({error:'Model provider returned HTTP 429'}),/квот/);
+  assert.match(providerError({error:'unexpected raw provider credential fixture'}),/Проверьте провайдера/);
+  assert.match(errorText(new ApiError(403,'Invalid, expired, or used invitation')),/Код приглашения/);
 });

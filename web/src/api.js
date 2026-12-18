@@ -16,14 +16,17 @@ export async function api(path, {method = 'GET', body, signal, stream = false} =
   }
   const response = await fetch('/api' + path, {method, body, signal, headers, credentials:'same-origin', cache:'no-store', redirect:'error'});
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/auth/') && path !== '/me' && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('goloom:session-expired'));
+    }
     let details;
     try { details = (await response.json()).error; } catch { /* non-JSON proxy error */ }
-    throw new ApiError(response.status, typeof details === 'string' ? details : `Request failed (${response.status})`);
+    throw new ApiError(response.status, typeof details === 'string' ? details : `Ошибка запроса (${response.status})`);
   }
   if (response.status === 204) return null;
   if (stream) {
     if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
-      throw new ApiError(response.status, 'The server did not start its event stream.');
+      throw new ApiError(response.status, 'Сервер не открыл поток ответа.');
     }
     return response.body;
   }
@@ -56,7 +59,7 @@ export async function readEvents(stream, onEvent) {
     if (field === 'event') type = value;
     if (field === 'data') {
       payloadLength += value.length;
-      if (payloadLength > 1_000_000) throw new Error('Event stream payload exceeds the size limit.');
+      if (payloadLength > 1_000_000) throw new Error('Данные события превышают допустимый размер.');
       data.push(value);
     }
   }
@@ -72,7 +75,7 @@ export async function readEvents(stream, onEvent) {
       start = i + 1;
     }
     pending = pending.slice(start);
-    if (pending.length > 1_000_000) throw new Error('Event stream data exceeds the size limit.');
+    if (pending.length > 1_000_000) throw new Error('Данные потока превышают допустимый размер.');
   }
   try {
     while (!completed) {
@@ -80,7 +83,7 @@ export async function readEvents(stream, onEvent) {
       consume(decoder.decode(value, {stream:!done}), done);
       if (done) break;
     }
-    if (!completed) throw new Error('The reply stream ended before completion.');
+    if (!completed) throw new Error('Поток ответа прервался до завершения.');
   } finally {
     try { await reader.cancel(); } catch { /* already closed or aborted */ }
     reader.releaseLock();

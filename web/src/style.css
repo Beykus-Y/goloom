@@ -167,3 +167,35 @@ dialog::backdrop {background:#0b0f13a8}
 .git-confirm input {width:16px;height:16px;flex:none;margin:1px 0}
 .git-push {margin-top:12px}
 .upload .upload-replace {flex:1 0 100%;display:flex;align-items:center;color:var(--muted)}
+.person-meta {min-width:0;display:grid;gap:2px}
+.person-meta .version-label {font-size:11px;line-height:1.2}
+.version-label:empty {display:none}
+.section-nav {display:flex;flex:none;gap:2px;border-radius:8px;padding:2px;background:var(--panel);border:1px solid var(--stroke)}
+.section-nav .tab {padding:5px 8px;white-space:nowrap;line-height:1.15}
+#section-page {grid-row:2 / -1;overflow:auto;min-width:0;padding:24px max(clamp(14px,4vw,36px),calc((100% - 900px)/2)) 36px}
+#section-page h1 {font-size:clamp(25px,4vw,38px);letter-spacing:-.05em;margin-bottom:12px}
+#section-page .settings-panel {max-width:680px}
+.workspace[data-section]:not([data-section=chat]) :is(#file-strip,#feed,.composer-area) {display:none}
+@media(max-width:700px) {
+  .section-nav .tab {padding:5px 6px;font-size:12px}
+  .topbar {gap:5px}
+  .topbar .files-button {padding:4px 6px;min-height:32px}
+  .topbar .files-button svg {display:none}
+  .topbar .chat-title {min-width:0}
+}
+.admin-content {margin-top:16px}
+.admin-pane h2 {margin-bottom:5px;font-size:21px;letter-spacing:-.03em}
+.admin-pane > .muted,.admin-pane > .feedback {margin-bottom:10px}
+.admin-list {display:grid;gap:8px}
+.admin-card,.admin-revealed:not(:empty) {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:12px;background:var(--panel);border:1px solid var(--stroke);border-radius:11px;min-width:0}
+.admin-card-info {display:grid;gap:3px;min-width:0;overflow-wrap:anywhere;flex:1 1 17ch}
+.admin-actions {display:flex;gap:6px;align-items:end;flex-wrap:wrap;min-width:0}
+.admin-role label,.admin-role select {font-size:12px}
+.admin-form {grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));align-items:end;margin:10px 0 16px}
+.admin-revealed:not(:empty) {display:grid;justify-content:stretch;gap:8px;margin-bottom:12px}
+.update-card dl {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:4px 10px;width:100%;margin:0}
+.update-card dd,.update-card dt {margin:0;overflow-wrap:anywhere}
+.update-card dt {color:var(--muted)}
+.admin-registrations {overflow-wrap:anywhere;max-width:100%;font-size:13px}
+.admin-registrations summary {cursor:pointer}
+.admin-registrations ul {max-height:160px;overflow:auto;margin:4px 0;padding-left:22px}

@@ -31,12 +31,14 @@ type memory struct {
 	Content string `json:"content"`
 }
 type provider struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Kind   string `json:"kind"`
-	URL    string `json:"base_url"`
-	Model  string `json:"model"`
-	HasKey bool   `json:"has_key"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	URL       string `json:"base_url"`
+	Model     string `json:"model"`
+	HasKey    bool   `json:"has_key"`
+	Shared    bool   `json:"shared"`
+	Shareable bool   `json:"shareable"`
 }
 type providerInput struct {
 	provider
@@ -253,7 +255,11 @@ func (a *App) open(owner, prov, endpoint string, blob []byte) (string, error) {
 	return string(p), e
 }
 func (a *App) providers(w http.ResponseWriter, r *http.Request, u user) {
-	rows, e := a.db.Query(r.Context(), `SELECT id,name,kind,base_url,model FROM providers WHERE user_id=$1 ORDER BY name,id LIMIT 30`, u.ID)
+	rows, e := a.db.Query(r.Context(), `SELECT id,name,kind,base_url,model,true AS has_key,false AS shared,secret FROM providers WHERE user_id=$1
+ UNION ALL SELECT g.id,p.name,p.kind,'',p.model,false,true,NULL::bytea
+ FROM provider_grants g JOIN providers p ON p.id=g.provider_id JOIN users o ON o.id=g.owner_id JOIN users target ON target.id=g.recipient_id
+ WHERE target.id=$1 AND `+activeGrantSQL+`
+ ORDER BY shared,name,id LIMIT 230`, u.ID)
 	if e != nil {
 		fail(w, 500, "Could not load providers")
 		return
@@ -262,11 +268,17 @@ func (a *App) providers(w http.ResponseWriter, r *http.Request, u user) {
 	list := make([]provider, 0)
 	for rows.Next() {
 		var p provider
-		if rows.Scan(&p.ID, &p.Name, &p.Kind, &p.URL, &p.Model) != nil {
+		var blob []byte
+		if rows.Scan(&p.ID, &p.Name, &p.Kind, &p.URL, &p.Model, &p.HasKey, &p.Shared, &blob) != nil {
 			fail(w, 500, "Could not load providers")
 			return
 		}
-		p.HasKey = true
+		if u.Role == "owner" && !p.Shared {
+			k, e := a.open(u.ID, p.ID, p.URL, blob)
+			endpoint, valid := a.endpoint(p.Kind, p.URL)
+			p.Shareable = e == nil && valid == nil && endpoint == p.URL && providerShareable(p.Kind, p.URL, k)
+		}
+
 		list = append(list, p)
 	}
 	if rows.Err() != nil {
@@ -283,15 +295,30 @@ var defaults = map[string]string{
 }
 
 func (a *App) endpoint(kind, raw string) (string, error) {
+	if kind == "alibaba" {
+		// Only an operator may change Alibaba's provider endpoint; user-facing
+		// base_url is ignored for this preset like the other built-in providers.
+		if a.cfg.alibabaURL == "" {
+			return defaults[kind], nil
+		}
+		return a.approvedEndpoint(a.cfg.alibabaURL, true)
+	}
 	if fixed, ok := defaults[kind]; ok {
 		return fixed, nil
 	}
 	if kind != "custom" {
 		return "", errors.New("Unsupported provider kind")
 	}
+	return a.approvedEndpoint(raw, false)
+}
+func (a *App) approvedEndpoint(raw string, alibaba bool) (string, error) {
 	u, e := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
-	if e != nil || len(raw) > 512 || u.Scheme != "https" || !a.cfg.customHosts[strings.ToLower(u.Hostname())] || u.Port() != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
-		return "", errors.New("Custom provider must use an administrator-approved HTTPS origin and a clean base path")
+	if e != nil || len(raw) > 512 || u.Scheme != "https" || u.Port() != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
+		return "", errors.New("Provider must use an administrator-approved HTTPS origin and a clean base path")
+	}
+	host := strings.ToLower(u.Hostname())
+	if !a.cfg.customHosts[host] && !(alibaba && (host == "coding.dashscope.aliyuncs.com" || host == "coding-intl.dashscope.aliyuncs.com")) {
+		return "", errors.New("Provider endpoint host is not approved")
 	}
 	return u.String(), nil
 }
@@ -373,7 +400,7 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 			}
 			blob = previous
 		}
-		if _, e = tx.Exec(ctx, `UPDATE providers SET name=$1,kind=$2,base_url=$3,model=$4,secret=$5 WHERE id=$6 AND user_id=$7`, v.Name, v.Kind, v.URL, v.Model, blob, pid, u.ID); e == nil {
+		if _, e = tx.Exec(ctx, `UPDATE providers SET name=$1,kind=$2,base_url=$3,model=$4,secret=$5,config_revision=CASE WHEN kind<>$2 OR base_url<>$3 OR model<>$4 OR secret<>$5 THEN config_revision+1 ELSE config_revision END WHERE id=$6 AND user_id=$7`, v.Name, v.Kind, v.URL, v.Model, blob, pid, u.ID); e == nil {
 			e = tx.Commit(ctx)
 		}
 		if e != nil {
@@ -382,6 +409,10 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 		}
 	}
 	v.HasKey = true
+	if u.Role == "owner" {
+		k, e := a.open(u.ID, v.ID, v.URL, blob)
+		v.Shareable = e == nil && providerShareable(v.Kind, v.URL, k)
+	}
 	code := 200
 	if r.Method == "POST" {
 		code = 201

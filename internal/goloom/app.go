@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"os"
 	"strings"
@@ -28,10 +29,23 @@ type Config struct {
 	customHosts, webHosts       map[string]bool
 	sandboxSocket, sandboxToken string
 	gitRepos                    map[string]bool
+	ownerEmail, alibabaURL      string
 }
 
 func LoadConfig() (Config, error) {
 	c := Config{Origin: os.Getenv("PUBLIC_ORIGIN"), insecure: os.Getenv("INSECURE_LOCAL_COOKIE") == "true", registration: os.Getenv("ALLOW_REGISTRATION") == "true", work: "workspaces", web: "web/dist", skills: "skills", customHosts: hosts(os.Getenv("CUSTOM_PROVIDER_HOSTS")), webHosts: hosts(os.Getenv("WEB_FETCH_HOSTS"))}
+	c.ownerEmail = strings.ToLower(strings.TrimSpace(os.Getenv("GOLOOM_OWNER_EMAIL")))
+	if c.ownerEmail != "" {
+		if addr, e := mail.ParseAddress(c.ownerEmail); e != nil || addr.Address != c.ownerEmail || len(c.ownerEmail) > 254 {
+			return c, errors.New("GOLOOM_OWNER_EMAIL must be one exact email address")
+		}
+	}
+	c.alibabaURL = strings.TrimSpace(os.Getenv("ALIBABA_TOKEN_PLAN_BASE_URL"))
+	if c.alibabaURL != "" {
+		if _, e := (&App{cfg: c}).endpoint("alibaba", ""); e != nil {
+			return c, errors.New("Invalid ALIBABA_TOKEN_PLAN_BASE_URL")
+		}
+	}
 	c.gitRepos = gitRepos(os.Getenv("GOLOOM_GITHUB_REPOS"))
 	c.sandboxSocket = os.Getenv("GOLOOM_SANDBOX_SOCKET")
 	c.sandboxToken = os.Getenv("GOLOOM_SANDBOX_TOKEN")
@@ -104,6 +118,9 @@ func New(ctx context.Context, c Config, db *pgxpool.Pool) (*App, error) {
 	if err = a.migrate(ctx); err != nil {
 		workspace.Close()
 		log.Printf("database migration failed (%T)", err)
+		if errors.Is(err, errOwnerMigration) {
+			return nil, err
+		}
 		return nil, errors.New("database migration failed")
 	}
 	return a, nil
@@ -142,11 +159,16 @@ func (a *App) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := a.migrateAccess(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
 func (a *App) Handler() http.Handler {
 	m := http.NewServeMux()
+	a.registerAdmin(m)
+	a.registerUpdater(m)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()

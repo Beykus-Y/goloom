@@ -111,24 +111,40 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	defer a.chatRuns.Delete(c)
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	var kind, url, model string
-	var blob []byte
-	if a.db.QueryRow(ctx, `SELECT kind,base_url,model,secret FROM providers WHERE user_id=$1 AND id=$2`, u.ID, in.ProviderID).Scan(&kind, &url, &model, &blob) != nil {
+	initial, e := a.lookupProvider(ctx, u, in.ProviderID)
+	if e != nil {
 		fail(w, 404, "Provider not found")
 		return
 	}
-	endpoint, e := a.endpoint(kind, url)
-	if e != nil || endpoint != url {
+	if endpoint, e := a.endpoint(initial.kind, initial.endpoint); e != nil || endpoint != initial.endpoint {
 		fail(w, 400, "Provider endpoint is no longer approved")
 		return
 	}
-	key, e := a.open(u.ID, in.ProviderID, url, blob)
-	if e != nil {
-		fail(w, 500, "Could not decrypt provider key")
+	if initial.shared && in.Model != "" && in.Model != initial.model {
+		fail(w, 400, "A shared provider uses the model selected by its owner")
 		return
 	}
-	if in.Model != "" {
-		model = in.Model
+	authorize := func(ctx context.Context) (string, string, string, error) {
+		p, e := a.lookupProvider(ctx, u, in.ProviderID)
+		if e != nil || p.id != initial.id || p.revision != initial.revision {
+			return "", "", "", errors.New("Provider authorization is no longer available")
+		}
+		endpoint, e := a.endpoint(p.kind, p.endpoint)
+		if e != nil || endpoint != p.endpoint {
+			return "", "", "", errors.New("Provider endpoint is no longer approved")
+		}
+		key, e := a.open(p.owner, p.id, p.endpoint, p.secret)
+		if e != nil {
+			return "", "", "", errors.New("Could not use provider credential")
+		}
+		if p.shared && !providerShareable(p.kind, p.endpoint, key) {
+			return "", "", "", errors.New("Provider authorization is no longer available")
+		}
+		model := p.model
+		if in.Model != "" && !p.shared {
+			model = in.Model
+		}
+		return endpoint, key, model, nil
 	}
 	history, e := a.buildHistory(ctx, u.ID, c)
 	if e != nil {
@@ -147,7 +163,7 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 	if s.send("status", map[string]string{"name": "provider", "state": "running"}) != nil {
 		return
 	}
-	answer, e := a.runAgent(ctx, s, endpoint, key, model, u, c, history)
+	answer, e := a.runAgent(ctx, s, authorize, u, c, history)
 	if e != nil {
 		_ = s.send("error", map[string]string{"error": e.Error()})
 		return
@@ -198,10 +214,17 @@ func (a *App) buildHistory(ctx context.Context, owner, chat string) ([]completio
 	}
 	return append(history, recent[i:]...), nil
 }
-func (a *App) runAgent(ctx context.Context, s streamEvent, url, key, model string, u user, chat string, history []completionMessage) (string, error) {
+
+type authorizeProvider func(context.Context) (string, string, string, error)
+
+func (a *App) runAgent(ctx context.Context, s streamEvent, authorize authorizeProvider, u user, chat string, history []completionMessage) (string, error) {
 	var output strings.Builder
 	totalCalls := 0
 	for step := 0; step < 5; step++ {
+		url, key, model, e := authorize(ctx)
+		if e != nil {
+			return "", e
+		}
 		m, e := a.complete(ctx, url, key, model, history, func(delta string) error {
 			if len(delta)+output.Len() > 64<<10 {
 				return errors.New("Response too long")
@@ -267,7 +290,69 @@ func (a *App) complete(ctx context.Context, endpoint, key, model string, message
 	if !strings.HasPrefix(strings.ToLower(p.Header.Get("Content-Type")), "text/event-stream") {
 		return m, errors.New("Provider did not return an SSE stream")
 	}
-	return readCompletion(p.Body, delta)
+	filter := secretFilter{key: key, emit: delta}
+	m, e = readCompletion(p.Body, filter.write)
+	if e != nil {
+		return m, e
+	}
+	if e = filter.flush(); e != nil {
+		return m, e
+	}
+	if key != "" {
+		m.Content = strings.ReplaceAll(m.Content, key, "[redacted]")
+		for _, c := range m.Calls {
+			if strings.Contains(c.ID, key) || strings.Contains(c.Function.Name, key) || strings.Contains(c.Function.Args, key) {
+				return completionMessage{}, errors.New("Provider response contained a credential")
+			}
+		}
+	}
+	return m, nil
+}
+
+// A provider receives its own bearer credential in the authorization header.
+// Defend against accidental literal echoes, including split SSE deltas.
+type secretFilter struct {
+	key, pending string
+	emit         func(string) error
+}
+
+func (f *secretFilter) write(s string) error {
+	if f.key == "" {
+		return f.emit(s)
+	}
+	s = f.pending + s
+	f.pending = ""
+	// Replace actual occurrences first, then retain only a partial suffix.
+	var out strings.Builder
+	for {
+		i := strings.Index(s, f.key)
+		if i < 0 {
+			break
+		}
+		out.WriteString(s[:i])
+		out.WriteString("[redacted]")
+		s = s[i+len(f.key):]
+	}
+	for n := min(len(f.key)-1, len(s)); n > 0; n-- {
+		if strings.HasSuffix(s, f.key[:n]) {
+			f.pending = s[len(s)-n:]
+			s = s[:len(s)-n]
+			break
+		}
+	}
+	out.WriteString(s)
+	if out.Len() == 0 {
+		return nil
+	}
+	return f.emit(out.String())
+}
+func (f *secretFilter) flush() error {
+	if f.pending == "" {
+		return nil
+	}
+	s := f.pending
+	f.pending = ""
+	return f.emit(s)
 }
 
 func readCompletion(body io.Reader, delta func(string) error) (completionMessage, error) {

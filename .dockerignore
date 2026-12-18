@@ -5,3 +5,5 @@ workspaces
 web/node_modules
 web/dist
 /goloom
+
+.updater-data

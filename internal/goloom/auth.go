@@ -1,6 +1,7 @@
 package goloom
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,17 +18,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type user struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
+	ID         string `json:"id"`
+	Email      string `json:"email"`
+	Role       string `json:"role"`
+	generation int64
+	sessionID  string
 }
 type credentials struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	Email      string `json:"email"`
+	Password   string `json:"password"`
+	InviteCode string `json:"invite_code"`
 }
 type claim struct {
 	Subject string `json:"sub"`
@@ -128,34 +134,50 @@ func (a *App) auth(f func(http.ResponseWriter, *http.Request, user)) http.Handle
 			return
 		}
 		var u user
-		e := a.db.QueryRow(r.Context(), `SELECT u.id,u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.expires_at>now()`, c.ID, c.Subject).Scan(&u.ID, &u.Email)
+		e := a.db.QueryRow(r.Context(), `SELECT u.id,u.email,u.role,u.session_generation FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.expires_at>now() AND NOT u.blocked AND s.generation=u.session_generation`, c.ID, c.Subject).Scan(&u.ID, &u.Email, &u.Role, &u.generation)
 		if e != nil {
 			fail(w, 401, "Sign in required")
 			return
 		}
+		u.sessionID = c.ID
 		f(w, r, u)
 	})
 }
-func (a *App) newSession(w http.ResponseWriter, r *http.Request, u user, status int) {
+func insertSession(ctx context.Context, tx pgx.Tx, u user) (claim, error) {
 	c := claim{Subject: u.ID, ID: id(), Expires: time.Now().Add(lifetime).Unix()}
-	tx, e := a.db.Begin(r.Context())
-	if e != nil {
-		fail(w, 500, "Could not start session")
-		return
+	if _, e := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id=$1 AND (expires_at<=now() OR generation!=$2)`, u.ID, u.generation); e != nil {
+		return claim{}, e
 	}
-	defer tx.Rollback(r.Context())
-	if _, e = tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1 AND expires_at<=now()`, u.ID); e == nil {
-		_, e = tx.Exec(r.Context(), `INSERT INTO sessions(id,user_id,expires_at) VALUES($1,$2,$3)`, c.ID, u.ID, time.Unix(c.Expires, 0))
-	}
-	if e == nil {
-		e = tx.Commit(r.Context())
-	}
-	if e != nil {
-		fail(w, 500, "Could not start session")
-		return
-	}
+	_, e := tx.Exec(ctx, `INSERT INTO sessions(id,user_id,expires_at,generation) VALUES($1,$2,$3,$4)`, c.ID, u.ID, time.Unix(c.Expires, 0), u.generation)
+	return c, e
+}
+func (a *App) sessionReply(w http.ResponseWriter, u user, c claim, status int) {
 	http.SetCookie(w, a.cookie(a.token(c), int(lifetime.Seconds())))
 	reply(w, status, u)
+}
+func (a *App) newSession(w http.ResponseWriter, r *http.Request, u user, status int) {
+	ctx := r.Context()
+	tx, e := a.db.Begin(ctx)
+	if e != nil {
+		fail(w, 500, "Could not start session")
+		return
+	}
+	defer tx.Rollback(ctx)
+	// Serialize with an admin block or session reset; reject a login authenticated
+	// against a generation that changed while bcrypt was in progress.
+	if e = tx.QueryRow(ctx, `SELECT role FROM users WHERE id=$1 AND session_generation=$2 AND NOT blocked FOR UPDATE`, u.ID, u.generation).Scan(&u.Role); e != nil {
+		fail(w, 401, "Incorrect email or password")
+		return
+	}
+	c, e := insertSession(ctx, tx, u)
+	if e == nil {
+		e = tx.Commit(ctx)
+	}
+	if e != nil {
+		fail(w, 500, "Could not start session")
+		return
+	}
+	a.sessionReply(w, u, c, status)
 }
 func (a *App) logout(w http.ResponseWriter, r *http.Request, u user) {
 	c, _ := a.claimRequest(r)
@@ -239,12 +261,21 @@ func (a *App) authPermit(w http.ResponseWriter, r *http.Request, email string) b
 	}
 }
 func (a *App) register(w http.ResponseWriter, r *http.Request) {
-	if !a.cfg.registration {
+	// Preserve the disabled public-registration behavior while allowing explicit invites.
+	c, ok := inputCreds(w, r)
+	if !ok {
+		return
+	}
+	code := strings.TrimSpace(c.InviteCode)
+	if !a.cfg.registration && code == "" {
 		fail(w, 403, "Registration is disabled")
 		return
 	}
-	c, ok := inputCreds(w, r)
-	if !ok || !a.authPermit(w, r, c.Email) {
+	if code != "" && !validInviteCode(code) {
+		fail(w, 403, "Invalid, expired, or used invitation")
+		return
+	}
+	if !a.authPermit(w, r, c.Email) {
 		return
 	}
 	defer func() { <-a.authSlots }()
@@ -253,8 +284,44 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "Registration failed")
 		return
 	}
-	u := user{ID: id(), Email: c.Email}
-	_, e = a.db.Exec(r.Context(), `INSERT INTO users (id,email,password_hash) VALUES ($1,$2,$3)`, u.ID, u.Email, hash)
+	ctx := r.Context()
+	tx, e := a.db.Begin(ctx)
+	if e != nil {
+		fail(w, 500, "Registration failed")
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, e = tx.Exec(ctx, accessLockSQL); e != nil {
+		fail(w, 500, "Registration failed")
+		return
+	}
+	u := user{ID: id(), Email: c.Email, Role: "user"}
+	var hasOwner bool
+	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE role='owner')`).Scan(&hasOwner); e != nil {
+		fail(w, 500, "Registration failed")
+		return
+	}
+	var inviteID string
+	if !hasOwner {
+		if !a.cfg.registration || code != "" || a.cfg.ownerEmail != "" && c.Email != a.cfg.ownerEmail {
+			fail(w, 403, "Owner setup is not allowed for this request")
+			return
+		}
+		u.Role = "owner"
+	} else if code != "" {
+		e = tx.QueryRow(ctx, `SELECT i.id,i.role FROM invites i JOIN users issuer ON issuer.id=i.creator_id
+  WHERE i.code_hash=$1 AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>clock_timestamp()) AND (i.max_uses IS NULL OR i.uses<i.max_uses)
+  AND NOT issuer.blocked AND (issuer.role='owner' OR (issuer.role='admin' AND i.role='user')) FOR UPDATE OF i`, inviteDigest(code)).Scan(&inviteID, &u.Role)
+		if e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				fail(w, 403, "Invalid, expired, or used invitation")
+			} else {
+				fail(w, 500, "Registration failed")
+			}
+			return
+		}
+	}
+	_, e = tx.Exec(ctx, `INSERT INTO users (id,email,password_hash,role) VALUES ($1,$2,$3,$4)`, u.ID, u.Email, hash, u.Role)
 	if e != nil {
 		var pe *pgconn.PgError
 		if errors.As(e, &pe) && pe.Code == "23505" {
@@ -264,7 +331,30 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	a.newSession(w, r, u, 201)
+	if inviteID != "" {
+		tag, err := tx.Exec(ctx, `UPDATE invites SET uses=uses+1,used_at=clock_timestamp(),used_by=$2 WHERE id=$1 AND (expires_at IS NULL OR expires_at>clock_timestamp()) AND revoked_at IS NULL AND (max_uses IS NULL OR uses<max_uses)`, inviteID, u.ID)
+		if err != nil {
+			fail(w, 500, "Registration failed")
+			return
+		}
+		if tag.RowsAffected() != 1 {
+			fail(w, 403, "Invalid, expired, or used invitation")
+			return
+		}
+		if _, e = tx.Exec(ctx, `INSERT INTO invite_registrations(invite_id,user_id) VALUES($1,$2)`, inviteID, u.ID); e != nil {
+			fail(w, 500, "Registration failed")
+			return
+		}
+	}
+	session, e := insertSession(ctx, tx, u)
+	if e == nil {
+		e = tx.Commit(ctx)
+	}
+	if e != nil {
+		fail(w, 500, "Registration failed")
+		return
+	}
+	a.sessionReply(w, u, session, 201)
 }
 
 var decoyHash, _ = bcrypt.GenerateFromPassword([]byte("not-an-authentic-password"), 12)
@@ -277,7 +367,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	defer func() { <-a.authSlots }()
 	u := user{Email: c.Email}
 	hash := decoyHash
-	err := a.db.QueryRow(r.Context(), `SELECT id,password_hash FROM users WHERE email=$1`, c.Email).Scan(&u.ID, &hash)
+	err := a.db.QueryRow(r.Context(), `SELECT id,password_hash,role,session_generation FROM users WHERE email=$1 AND NOT blocked`, c.Email).Scan(&u.ID, &hash, &u.Role, &u.generation)
 	if bcrypt.CompareHashAndPassword(hash, []byte(c.Password)) != nil || err != nil {
 		fail(w, 401, "Incorrect email or password")
 		return

@@ -15,7 +15,10 @@ services:
     restart: unless-stopped
   goloom:
     image: goloom:current
-    build: .
+    build:
+      context: .
+      args:
+        GOLOOM_BUILD_COMMIT: ${GOLOOM_BUILD_COMMIT:-unknown}
     environment:
       PGHOST: postgres
       PGUSER: goloom
@@ -25,15 +28,17 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY}
       SESSION_KEY: ${SESSION_KEY:?Set SESSION_KEY}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
+      GOLOOM_OWNER_EMAIL: ${GOLOOM_OWNER_EMAIL:-}
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
       INSECURE_LOCAL_COOKIE: ${INSECURE_LOCAL_COOKIE:-false}
+      ALIBABA_TOKEN_PLAN_BASE_URL: ${ALIBABA_TOKEN_PLAN_BASE_URL:-}
       CUSTOM_PROVIDER_HOSTS: ${CUSTOM_PROVIDER_HOSTS:-}
       WEB_FETCH_HOSTS: ${WEB_FETCH_HOSTS:-}
       GOLOOM_GITHUB_REPOS: ${GOLOOM_GITHUB_REPOS:-}
     volumes:
       - workspace:/app/workspaces
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${GOLOOM_PORT:-8080}:8080"
     depends_on:
       postgres: {condition: service_healthy}
     read_only: true

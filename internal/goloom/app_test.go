@@ -63,7 +63,7 @@ func TestCSRFAndAuth(t *testing.T) {
 		{"POST", "/api/auth/register", "", "1", 403},
 		{"POST", "/api/auth/register", "https://evil.test", "1", 403},
 		{"POST", "/api/auth/register", "https://chat.test", "", 403},
-		{"POST", "/api/auth/register", "https://chat.test", "1", 403}, // registration disabled
+		{"POST", "/api/auth/register", "https://chat.test", "1", 415}, // registration disabled
 		{"GET", "/api/chats", "", "", 401},
 	} {
 		r := httptest.NewRequest(v.method, v.path, nil)
@@ -185,7 +185,9 @@ func TestAgentWithRealHTTPAndTools(t *testing.T) {
 	defer stub.Close()
 	a.client = stub.Client()
 	rec := httptest.NewRecorder()
-	out, e := a.runAgent(context.Background(), streamEvent{rec}, stub.URL+"/v1", "fixture", "local", u, c, []completionMessage{{Role: "user", Content: "make a note"}})
+	out, e := a.runAgent(context.Background(), streamEvent{rec}, func(context.Context) (string, string, string, error) {
+		return stub.URL + "/v1", "fixture", "local", nil
+	}, u, c, []completionMessage{{Role: "user", Content: "make a note"}})
 	if e != nil || out != "Saved." || !strings.Contains(rec.Body.String(), "event: status") || !strings.Contains(rec.Body.String(), "event: delta") {
 		t.Fatal(out, e, rec.Body.String())
 	}

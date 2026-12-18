@@ -7,7 +7,9 @@ import {fileURLToPath} from 'node:url';
 const workspace = fileURLToPath(new URL('../',import.meta.url));
 const json = (body,status=200) => Response.json(body,{status});
 const encoder = new TextEncoder();
-const buildClient = async () => {
+let client;
+const buildClient = () => client ??= compileClient();
+const compileClient = async () => {
   const built = await build({root:workspace, configFile:false, logLevel:'silent', build:{write:false,minify:false}});
   return built.output.find(output=>output.type === 'chunk' && output.isEntry).code;
 };
@@ -131,7 +133,7 @@ test('built workspace login, chat streaming, provider credentials, files and acc
     q('#git-workspace').click();
     const importForm = await waitFor(()=>q('select[name=repo]')?.form);
     importForm.requestSubmit();
-    const diff = await waitFor(()=>q('button[aria-label="View diff for summary.md"]'));
+    const diff = await waitFor(()=>q('button[aria-label="Показать изменения файла summary.md"]'));
     diff.click();
     await waitFor(()=>q('.git-diff pre')?.textContent === '+ Example result');
     const pushForm = q('.git-push');
@@ -142,7 +144,7 @@ test('built workspace login, chat streaming, provider credentials, files and acc
     assert.equal(pushed,false);
     confirmPush = true;
     pushForm.requestSubmit();
-    await waitFor(()=>q('.git-panel .feedback')?.textContent === 'Pushed commit fixture-commit.');
+    await waitFor(()=>q('.git-panel .feedback')?.textContent === 'Отправлен коммит fixture-commit.');
     assert.equal(pushed,true);
     q('#git-account').click();
     const gitForm = await waitFor(()=>q('input[name=author_name]')?.form);
@@ -165,4 +167,170 @@ test('built workspace login, chat streaming, provider credentials, files and acc
     assert.equal(window.localStorage.length,0);
     assert.equal(window.sessionStorage.length,0);
   } finally { if (typeof window.close === 'function') window.close(); }
+});
+
+function browserFixture(fetch,url='https://workspace.example') {
+  const {window}=new JSDOM('<!doctype html><div id="app"></div>',{runScripts:'outside-only',pretendToBeVisual:true,url});
+  window.fetch=fetch;
+  window.confirm=()=>true;
+  window.TextDecoder=TextDecoder;
+  window.TextEncoder=TextEncoder;
+  return {window,q:s=>window.document.querySelector(s),all:s=>Array.from(window.document.querySelectorAll(s))};
+}
+const fakeVersion = {version:'0.2.0',commit:'1234567890abcdef'};
+const users = [
+  {id:'owner',email:'owner@example.test',role:'owner',blocked:false},
+  {id:'admin',email:'admin@example.test',role:'admin',blocked:false},
+  {id:'member',email:'member@example.test',role:'user',blocked:false},
+];
+
+test('invite fragment opens Russian registration, clears URL, and expires the session on auth failure', async () => {
+  const code=await buildClient();
+  let registered=false;
+  const {window,q}=browserFixture(async(path,options)=>{
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json({error:'Sign in required'},401);
+    if (path==='/api/auth/register') {
+      assert.deepEqual(JSON.parse(options.body),{email:'member@example.test',password:'test-fixture-pass',invite_code:'test-secret'});
+      registered=true; return json(users[2],201);
+    }
+    if (path==='/api/chats') return json([]);
+    if (path==='/api/providers') return json([{id:'shared-model',name:'Общая модель',model:'fixture/locked',shared:true}]);
+    if (path==='/api/settings') return json({error:'Sign in required'},401);
+    if (path==='/api/memory') return json([]);
+    throw new Error('Unexpected fixture request '+path);
+  },'https://workspace.example/#invite=test-secret');
+  try {
+    window.eval(code);
+    const form=await waitFor(()=>q('.auth-form form'));
+    assert.equal(form.elements.invite_code.value,'test-secret');
+    assert.equal(window.location.hash,'');
+    form.elements.email.value='member@example.test';
+    form.elements.password.value='test-fixture-pass';
+    form.requestSubmit();
+    await waitFor(()=>q('#provider')?.value==='shared-model');
+    assert.equal(registered,true);
+    assert.equal(q('#model').readOnly,true);
+    assert.equal(q('#model').value,'fixture/locked');
+    assert.equal(q('[data-section=admin]'),null);
+    assert.equal(q('.version-label').textContent,'0.2.0 · 1234567890');
+    q('#settings').click();
+    assert.equal(q('.workspace').dataset.section,'settings');
+    assert.equal(q('.settings-item button'),null);
+    q('[data-tab=memory]').click();
+    await waitFor(()=>q('.auth-form h2')?.textContent==='Вход в GoLoom');
+    assert.match(q('.auth-form .feedback').textContent,/Сеанс завершён/);
+  } finally { if (typeof window.close==='function') window.close(); }
+});
+
+test('owner can administer users, one-time invites, model grants and updater', async()=>{
+  const code=await buildClient();
+  const requests=[];
+  const now=new Date().toISOString();
+  const expires=new Date(Date.now()+3600000).toISOString();
+  let invitation,grant;
+  let update={enabled:true,current_commit:'old',remote_commit:'new',update_available:true,state:'idle',log:'<script>not executable</script>',updated_at:now};
+  const {window,q,all}=browserFixture(async(path,options)=>{
+    const verb=options.method;
+    const body=options.body ? JSON.parse(options.body) : undefined;
+    requests.push({path,verb,body});
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json(users[0]);
+    if (path==='/api/chats') return json([]);
+    if (path==='/api/providers') return json([
+      {id:'model1',name:'Shared allowed',model:'test',kind:'deepseek',shareable:true},
+      {id:'model2',name:'Alibaba',model:'test',kind:'alibaba'},
+      {id:'model3',name:'Shared to owner',model:'test',shared:true},
+    ]);
+    if (path==='/api/admin/users') return json(users);
+    if (path==='/api/admin/users/member' && verb==='PATCH') return json({...users[2],...body});
+    if (path==='/api/admin/users/member/reset-sessions') return new Response(null,{status:204});
+    if (path==='/api/admin/invites' && verb==='POST') {
+      invitation={id:'invite',role:body.role,expires_at:expires,created_at:now};
+      return json({...invitation,code:'once-fixture'},201);
+    }
+    if (path==='/api/admin/invites/invite' && verb==='DELETE') {
+      invitation.revoked_at=now;
+      return new Response(null,{status:204});
+    }
+    if (path==='/api/admin/invites') return json(invitation?[invitation]:[]);
+    if (path==='/api/admin/grants' && verb==='POST') {
+      grant={id:'grant',provider_name:'Shared allowed',user_email:users[2].email,expires_at:expires};
+      return json(grant,201);
+    }
+    if (path==='/api/admin/grants/grant' && verb==='DELETE') {
+      grant.revoked_at=now;
+      return new Response(null,{status:204});
+    }
+    if (path==='/api/admin/grants') return json(grant?[grant]:[]);
+    if (path==='/api/admin/update') return json(update);
+    if (path==='/api/admin/update/check') {update={...update,state:'idle'}; return json(update,202);}
+    if (path==='/api/admin/update/apply') {update={...update,state:'updated',update_available:false}; return json(update,202);}
+    throw new Error('Unexpected fixture request '+verb+' '+path);
+  });
+  const clickLabel=text=>all('#section-page button').find(button=>button.textContent===text).click();
+  try {
+    window.eval(code);
+    (await waitFor(()=>q('[data-section=admin]'))).click();
+    await waitFor(()=>all('.admin-card').length===3);
+    const member=all('.admin-card').find(card=>card.textContent.includes(users[2].email));
+    [...member.querySelectorAll('button')].find(button=>button.textContent==='Сбросить сеансы').click();
+    await waitFor(()=>requests.some(r=>r.path==='/api/admin/users/member/reset-sessions' && r.verb==='POST'));
+    await waitFor(()=>q('.admin-pane .feedback')?.textContent==='Сеансы завершены.');
+    [...member.querySelectorAll('button')].find(button=>button.textContent==='Заблокировать').click();
+    await waitFor(()=>requests.some(r=>r.path==='/api/admin/users/member' && r.body?.blocked===true));
+    await waitFor(()=>q('.admin-pane .feedback')?.textContent==='Пользователь заблокирован.');
+    q('[data-admin-tab=invites]').click();
+    q('.admin-form').requestSubmit();
+    const revealed=await waitFor(()=>q('input[aria-label="Ссылка для регистрации"]'));
+    assert.equal(revealed.value,'https://workspace.example/#invite=once-fixture');
+    await waitFor(()=>q('.admin-card button'));
+    clickLabel('Отозвать');
+    await waitFor(()=>invitation?.revoked_at);
+    q('[data-admin-tab=grants]').click();
+    await waitFor(()=>q('.admin-form select[name=provider]')?.options.length);
+    assert.deepEqual(Array.from(q('.admin-form select[name=provider]').options,v=>v.value),['model1']);
+    q('.admin-form select[name=user]').value='member';
+    q('.admin-form').requestSubmit();
+    await waitFor(()=>requests.some(r=>r.path==='/api/admin/grants' && r.body?.user_id==='member'));
+    await waitFor(()=>q('.admin-card button'));
+    clickLabel('Отозвать');
+    await waitFor(()=>grant?.revoked_at);
+    q('[data-admin-tab=update]').click();
+    await waitFor(()=>q('.update-card dd'));
+    assert.equal(q('.admin-pane pre script'),null);
+    clickLabel('Проверить обновления');
+    await waitFor(()=>requests.some(r=>r.path==='/api/admin/update/check'));
+    await waitFor(()=>all('#section-page button').some(b=>b.textContent==='Проверить обновления'&&!b.disabled));
+    clickLabel('Обновить сейчас');
+    await waitFor(()=>requests.some(r=>r.path==='/api/admin/update/apply'));
+  } finally { if (typeof window.close==='function') window.close(); }
+});
+
+test('administrator cannot manage owner/admin accounts, grant models, or apply updates', async()=>{
+  const code=await buildClient();
+  const {window,q,all}=browserFixture(async(path)=>{
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json(users[1]);
+    if (path==='/api/chats' || path==='/api/providers') return json([]);
+    if (path==='/api/admin/users') return json(users);
+    if (path==='/api/admin/invites') return json([]);
+    if (path==='/api/admin/update') return json({enabled:true,state:'idle',update_available:true});
+    throw new Error('Unexpected fixture request '+path);
+  });
+  try {
+    window.eval(code);
+    (await waitFor(()=>q('[data-section=admin]'))).click();
+    await waitFor(()=>all('.admin-card').length===3);
+    const cards=all('.admin-card');
+    assert.equal(cards[0].querySelectorAll('button').length,0);
+    assert.equal(cards[1].querySelectorAll('button').length,0);
+    assert.equal(cards[2].querySelectorAll('button').length,2);
+    assert.equal(q('[data-admin-tab=grants]'),null);
+    q('[data-admin-tab=invites]').click();
+    assert.equal(q('select[name=role]').options.length,1);
+    q('[data-admin-tab=update]').click();
+    await waitFor(()=>q('.update-card dd'));
+    assert.equal(all('.admin-pane button').some(b=>b.textContent==='Обновить сейчас'),false);
+  } finally { if (typeof window.close==='function') window.close(); }
 });

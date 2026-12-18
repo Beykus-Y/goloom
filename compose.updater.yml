@@ -1,0 +1,17 @@
+# Optional; install scripts/updater-daemon.sh on the host first.
+services:
+  goloom:
+    environment:
+      GOLOOM_UPDATER_DIR: /data/updater
+    volumes:
+      - type: bind
+        source: ./.updater-data/requests
+        target: /data/updater/requests
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.updater-data/status
+        target: /data/updater/status
+        read_only: true
+        bind:
+          create_host_path: false

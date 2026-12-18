@@ -2,9 +2,9 @@
 
 All browser traffic is same-origin. Mutations require the matching Origin and `X-GoLoom: 1`; use JSON except file uploads (multipart field `file`). Errors use `{"error":"..." }`. The session is never exposed to JavaScript.
 
-- POST /api/auth/register and /api/auth/login: `{email,password}` → `{id,email}`
+- POST /api/auth/register: `{email,password,invite_code?}` → `{id,email,role}`. A valid invite allows signup even if public registration is disabled. Login takes `{email,password}` and returns the same account data.
 - POST /api/auth/logout: 204
-- GET /api/me: `{id,email}`; 401 if not authenticated.
+- GET /api/me: `{id,email,role}`; 401 if not authenticated.
 - GET /api/chats: array of `{id,title}`; POST sends `{title}`; DELETE /api/chats/{id} removes chat.
 - GET /api/chats/{id}/messages: array of `{id,role,content,created_at}`.
 - POST /api/chats/{id}/messages: `{content,provider_id,model}` → SSE `delta` with `{content}`, `status` with `{name,state}`, `done` with `{}`, or `error` with `{error}`.
@@ -14,6 +14,14 @@ All browser traffic is same-origin. Mutations require the matching Origin and `X
 - GET /api/chats/{id}/files: array of `{name,size}`. POST uploads; GET /api/chats/{id}/files/{name} downloads.
 - POST /api/chats/{id}/sandbox: explicit user action; JSON `{tool:"python_exec"|"bash_exec",source}`, returns `{stdout,exit_code,truncated}`. An operator-configured local broker is required; otherwise 503. It is not callable by the model.
 - POST /api/chats/{id}/web-fetch: explicit user action with JSON `{url,name}`, where `name` is a new `.md` file. Saves the untrusted extracted content into the current workspace. Disabled unless the VPS operator configures `WEB_FETCH_HOSTS` (comma-separated public HTTPS hostnames). No authentication or redirects are forwarded; only the explicitly submitted URL is fetched.
+
+## Administration
+
+- GET /api/version → `{version,commit}`. The running commit is stamped at build time; unversioned builds report `unknown`.
+- GET /api/admin/users lists accounts. PATCH /api/admin/users/{id} sets `blocked` or `role`, and POST /api/admin/users/{id}/reset-sessions invalidates all existing sessions without resetting the password. Admins can manage regular accounts; only the owner can assign roles or manage admins. The single owner cannot be blocked or demoted through this API.
+- GET/POST /api/admin/invites lists or creates invites; DELETE /api/admin/invites/{id} revokes one. Raw codes are returned only at creation; the list identifies registration history without exposing reusable codes.
+- GET/POST /api/admin/grants lists or creates access to an owned provider. DELETE /api/admin/grants/{id} stops future requests with that grant. Guests select the grant's provider entry in chat and use its configured model, not the underlying writable provider ID. In-flight upstream requests cannot be recalled. Alibaba Token Plan grants are not supported.
+- GET /api/admin/update returns read-only status. POST /api/admin/update/check queues a check; POST /api/admin/update/apply queues an update (owner only). Accepted jobs return 202. Responses include `{enabled,current_commit,remote_commit,update_available,state,log,updated_at}`. Poll the GET endpoint during queued/checking/updating. A host runner must be installed; the API does not run shell commands or receive Docker access.
 
 ## Optional GitHub integration
 
