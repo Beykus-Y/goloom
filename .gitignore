@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+/workspaces/
+/web/node_modules/
+/web/dist/
+/goloom

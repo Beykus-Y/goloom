@@ -1,0 +1,15 @@
+# Optional; the host broker runs separately with rootless Docker under the workspace owner.
+# docker compose -f docker-compose.yml -f compose.sandbox.yml up -d --build
+services:
+  goloom:
+    environment:
+      GOLOOM_SANDBOX_SOCKET: /run/goloom/sandbox.sock
+      GOLOOM_SANDBOX_TOKEN: ${GOLOOM_SANDBOX_TOKEN:?Set a separate sandbox token}
+    volumes:
+      - type: bind
+        source: ${GOLOOM_SANDBOX_RUN_DIR:?Set the host broker's socket directory}
+        target: /run/goloom
+        read_only: true
+      - type: bind
+        source: ${GOLOOM_WORKSPACES_DIR:?Set the host broker's workspace directory}
+        target: /app/workspaces

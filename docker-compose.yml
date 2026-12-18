@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: goloom
+      POSTGRES_USER: goloom
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "goloom", "-d", "goloom"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  goloom:
+    image: goloom:current
+    build: .
+    environment:
+      PGHOST: postgres
+      PGUSER: goloom
+      PGDATABASE: goloom
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      PGSSLMODE: disable
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY}
+      SESSION_KEY: ${SESSION_KEY:?Set SESSION_KEY}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
+      INSECURE_LOCAL_COOKIE: ${INSECURE_LOCAL_COOKIE:-false}
+      CUSTOM_PROVIDER_HOSTS: ${CUSTOM_PROVIDER_HOSTS:-}
+      WEB_FETCH_HOSTS: ${WEB_FETCH_HOSTS:-}
+      GOLOOM_GITHUB_REPOS: ${GOLOOM_GITHUB_REPOS:-}
+    volumes:
+      - workspace:/app/workspaces
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres: {condition: service_healthy}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 768m
+    restart: unless-stopped
+volumes:
+  db:
+  workspace:
