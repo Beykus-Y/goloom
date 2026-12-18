@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -79,6 +81,9 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	head, tree := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	content := []byte("alpha\nbeta\n")
 	blob := blobID(content)
+	sub := strings.Repeat("c", 40)
+	nextHead := strings.Repeat("d", 40)
+	var mutations atomic.Int32
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/fixture/project":
@@ -88,7 +93,28 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 		case "/repos/fixture/project/git/commits/" + head:
 			reply(w, 200, map[string]any{"tree": map[string]string{"sha": tree}})
 		case "/repos/fixture/project/git/trees/" + tree:
-			reply(w, 200, map[string]any{"tree": []map[string]any{{"path": "README.md", "mode": "100644", "type": "blob", "size": len(content), "sha": blob}}})
+			reply(w, 200, map[string]any{"tree": []map[string]any{{"path": "README.md", "mode": "100644", "type": "blob", "size": len(content), "sha": blob}, {"path": "src", "type": "tree", "mode": "040000", "sha": sub}}})
+		case "/repos/fixture/project/git/trees/" + sub:
+			reply(w, 200, map[string]any{"tree": []map[string]any{
+				{"path": "main.go", "mode": "100644", "type": "blob", "size": len(content), "sha": blob},
+				{"path": ".env", "mode": "100644", "type": "blob", "size": len(content), "sha": blob},
+				{"path": "escape", "mode": "120000", "type": "blob", "size": len(content), "sha": blob},
+				{"path": "module", "mode": "160000", "type": "commit", "sha": head},
+			}})
+		case "/graphql":
+			mutations.Add(1)
+			var in struct {
+				Variables struct {
+					Input struct {
+						Expected string                            `json:"expectedHeadOid"`
+						Changes  struct{ Additions []gitAddition } `json:"fileChanges"`
+					}
+				}
+			}
+			if json.NewDecoder(r.Body).Decode(&in) != nil || r.Method != "POST" || in.Variables.Input.Expected != head || len(in.Variables.Input.Changes.Additions) != 2 {
+				t.Error("wrong approved changes")
+			}
+			reply(w, 200, map[string]any{"data": map[string]any{"createCommitOnBranch": map[string]any{"commit": map[string]any{"oid": nextHead}}}})
 		case "/repos/fixture/project/git/blobs/" + blob:
 			reply(w, 200, map[string]any{"content": base64.StdEncoding.EncodeToString(content), "sha": blob, "size": len(content), "encoding": "base64"})
 		case "/repos/fixture/project/actions/runs":
@@ -116,6 +142,50 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	if got := run("repo_open", `{"repo":"fixture/project","ref":"main"}`); !strings.Contains(got, head) {
 		t.Fatal(got)
 	}
+	if got := run("repo_open", `{"repo":"fixture/project","ref":"main","path":"src"}`); !strings.Contains(got, "main.go") || strings.Contains(got, ".env") || strings.Contains(got, "escape") || strings.Contains(got, "module") {
+		t.Fatal(got)
+	}
+	if got := run("file_read", `{"path":"src/main.go","start":1,"end":2}`); !strings.Contains(got, "beta") {
+		t.Fatal(got)
+	}
+	if got := run("file_edit", `{"path":"src/main.go","old_str":"beta","new_str":"nested edit"}`); strings.HasPrefix(got, "Error:") {
+		t.Fatal(got)
+	}
+	if got := run("file_edit", `{"path":"src/main.go","old_str":"beta","new_str":"repeat"}`); !strings.Contains(got, "conflict") {
+		t.Fatal(got)
+	}
+	if got := run("file_read", `{"path":"src/main.go","start":2,"end":2}`); !strings.Contains(got, "nested edit") {
+		t.Fatal(got)
+	}
+	for _, p := range []string{"src/escape", "src/module", "src/.env", "src/../README.md", "src/credentials.json"} {
+		if got := run("file_read", fmt.Sprintf(`{"path":%q,"start":1,"end":1}`, p)); !strings.HasPrefix(got, "Error:") {
+			t.Fatal(p, got)
+		}
+	}
+	cross, _ := a.pulseWorkspaceTool(ctx, user{ID: id()}, room.ID, pulseFixtureCall("file_read", `{"path":"src/main.go","start":1,"end":2}`))
+	if !strings.HasPrefix(cross, "Error:") {
+		t.Fatal("cross-account source read")
+	}
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Sources []struct {
+				Name string
+				Data []byte
+			}
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Sources) != 1 || body.Sources[0].Name != "src/main.go" || string(body.Sources[0].Data) != "alpha\nnested edit\n" {
+			t.Errorf("wrong sandbox selection: %#v", body)
+		}
+		reply(w, 200, sandboxResult{ExitCode: 0})
+	}))
+	defer broker.Close()
+	a.sandbox = &http.Client{Transport: fixtureTransport{broker.URL, broker.Client()}}
+	route := "/api/chats/" + room.ID
+	apiAccess(t, h, "POST", route+"/sandbox", `{"tool":"bash_exec","source":"cat src/main.go"}`, ck, 200)
+	if diff := apiAccess(t, h, "GET", route+"/git/diff?name=src%2Fmain.go", "", ck, 200).Body.String(); !strings.Contains(diff, "+nested edit") || !strings.Contains(diff, "-beta") {
+		t.Fatal(diff)
+	}
+
 	if got := run("file_edit", `{"path":"README.md","old_str":"beta","new_str":"changed"}`); strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
 	}
@@ -127,5 +197,39 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	}
 	if got := run("github_sync", `{"action":"push"}`); !strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
+	}
+	if mutations.Load() != 0 {
+		t.Fatal("model initiated a remote write")
+	}
+	apiAccess(t, h, "PUT", "/api/git/settings", `{"api_key":"offline-fixture-token"}`, ck, 200)
+	status := parseAccess[gitStatus](t, apiAccess(t, h, "GET", route+"/git/status", "", ck, 200))
+	if len(status.Changes) != 2 || status.Changes[1].Name != "src/main.go" {
+		t.Fatal(status)
+	}
+	body := fmt.Sprintf(`{"expected_head":%q,"preview_id":%q,"message":"explicit fixture","confirm":true}`, head, status.PreviewID)
+	apiAccess(t, h, "POST", route+"/git/push", body, ck, 200)
+	if mutations.Load() != 1 {
+		t.Fatal("confirmation did not apply exactly once")
+	}
+	var cached int
+	if e := db.QueryRow(ctx, `SELECT count(*) FROM git_source_edits WHERE chat_id=$1`, room.ID).Scan(&cached); e != nil || cached != 0 {
+		t.Fatal("source overlay not cleared after confirmed push")
+	}
+
+}
+
+func TestNestedGitEditMustFitReview(t *testing.T) {
+	exact := []byte(strings.Repeat("x", 32<<10))
+	if !nestedEditReviewable(exact) || !reviewableGitDiff(exact, exact) {
+		t.Fatal("valid boundary rejected")
+	}
+	tooLarge := append(exact, 'x')
+	for _, b := range [][]byte{tooLarge, []byte(strings.Repeat("\n", 751)), []byte("x\x00")} {
+		if nestedEditReviewable(b) {
+			t.Fatal("unreviewable nested edit accepted")
+		}
+	}
+	if reviewableGitDiff(tooLarge, tooLarge) {
+		t.Fatal("oversized comparison accepted")
 	}
 }

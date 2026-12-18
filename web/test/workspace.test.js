@@ -537,3 +537,78 @@ test('PNG can be detached, sent once and reopened mid-run; a new tab only reads 
     assert.equal(requests.length,1);assert.equal(second.q('.run-badge').dataset.status,'done');
   }finally{if(typeof b.window.close==='function')b.window.close();if(typeof second?.window.close==='function')second.window.close();}
 });
+
+test('two chats keep independent model and delegate choices across delayed writes, history, reload and a blank draft',async()=>{
+  const models=[{id:'p',kind:'custom',name:'P',model:'default'},{id:'r',kind:'pulse_relay',name:'R',model:'worker'},{id:'g',kind:'custom',name:'Grant',model:'owner-only',shared:true}];
+  const chats=[{id:'a',title:'Alpha'},{id:'b',title:'Beta'}];let hold,started=false,newBody;
+  const fixture=async(path,opt)=>{
+    if(path==='/api/version')return json(fakeVersion);
+    if(path==='/api/me')return json(users[0]);
+    if(path==='/api/providers')return json(models);
+    if(path.includes('/models'))return json({models:[]});
+    if(path==='/api/chats'&&opt.method==='POST'){newBody=JSON.parse(opt.body);const c={...newBody,id:'c'};chats.push(c);return json(c,201);}
+    if(path==='/api/chats')return json(chats);
+    const [,id,kind]=path.match(/^\/api\/chats\/(\w+)\/(.*)$/)||[];
+    if(kind==='preferences'){
+      const prefs=JSON.parse(opt.body);
+      if(id==='a'&&!started){started=true;await new Promise(r=>hold=r);}
+      chats.find(c=>c.id===id).preferences=prefs;
+      return new Response(null,{status:204});
+    }
+    if(kind==='messages'||kind==='files')return json([]);
+    if(kind==='runs/latest')return json(null);
+    if(kind==='runs')return json({id:'run',model:'draft-model',status:'done'},202);
+    if(kind?.startsWith('runs/run/events'))return json({run:{id:'run',status:'done'},events:[]});
+    throw Error('unhandled '+path);
+  };
+  const page=async id=>{const b=browserFixture(fixture,'https://workspace.example/chat/'+id);b.window.eval(await buildClient());await waitFor(()=>b.q('#send')&&!b.q('#send').disabled);return b;};
+  const b=await page('a');let second;
+  const change=(el,v,ev='change')=>{el.value=v;el.dispatchEvent(new b.window.Event(ev,{bubbles:true}));};
+  const open=async(title)=>{b.all('.chat-button').find(x=>x.textContent.includes(title)).click();await waitFor(()=>!b.q('#send').disabled);};
+  try{
+    change(b.q('#model'),'alpha/model','input');change(b.q('#pulse-provider'),'r');change(b.q('#pulse-model'),'alpha/helper','input');
+    await open('Beta');
+    assert.equal(b.q('#model').value,'default','unconfigured Beta must never inherit Alpha');
+    assert.equal(b.q('#pulse-provider').value,'');
+    change(b.q('#provider'),'g');assert.equal(b.q('#model').readOnly,true);
+    await waitFor(()=>chats[1].preferences?.provider_id==='g');
+    assert.equal(chats[1].preferences.model||'','');
+    await open('Alpha');assert.equal(b.q('#model').value,'alpha/model');assert.equal(b.q('#pulse-model').value,'alpha/helper');
+    await waitFor(()=>hold);hold();await waitFor(()=>chats[0].preferences?.pulse_model==='alpha/helper');
+    second=await page('a');assert.equal(second.q('#model').value,'alpha/model');assert.equal(second.q('#pulse-provider').value,'r');
+    assert.equal(second.q('#pulse-model').value,'alpha/helper');
+    b.q('#new').click();assert.equal(b.q('#model').value,'default');assert.equal(b.q('#pulse-provider').value,'');
+    change(b.q('#model'),'draft-model','input');assert.equal(chats.length,2);
+    b.q('#prompt').value='send new';b.q('.composer').requestSubmit();
+    await waitFor(()=>newBody);assert.equal(newBody.preferences.model,'draft-model');
+  }finally{hold?.();if(typeof second?.window.close==="function")second.window.close();if(typeof b.window.close==="function")b.window.close();}
+});
+
+test('resetting the current Pulse worker asks for confirmation without clearing conversation, files or preferences',async()=>{
+  let resets=0,confirm=false;
+  const {window,q}=browserFixture(async(path,opt)=>{
+    if(path==='/api/version')return json(fakeVersion);
+    if(path==='/api/me')return json(users[2]); // ordinary chat owner, not server admin
+    if(path==='/api/providers')return json([{id:'r',kind:'pulse_relay',name:'Pulse',model:'base'}]);
+    if(path==='/api/providers/r/models')return json({models:['chosen']});
+    if(path==='/api/chats')return json([{id:'a',title:'A',preferences:{provider_id:'r',model:'chosen'}}]);
+    if(path==='/api/chats/a/files')return json([{name:'fixture.txt',size:5}]);
+    if(path==='/api/chats/a/messages')return json([{role:'user',content:'keep me'}]);
+    if(path==='/api/chats/a/runs/latest')return json(null);
+    if(path==='/api/chats/a/pulse/reset'){
+      assert.equal(opt.method,'POST');assert.deepEqual(JSON.parse(opt.body),{confirm:true});resets++;
+      return new Response(null,{status:204});
+    }
+    throw Error('unhandled '+path);
+  },'https://workspace.example/chat/a');
+  try{
+    window.confirm=()=>confirm;window.eval(await buildClient());
+    await waitFor(()=>q('#pulse-reset')&&!q('#pulse-reset').hidden&&!q('#pulse-reset').disabled&&q('.message-body'));
+    q('#pulse-reset').click();assert.equal(resets,0);
+    confirm=true;q('#pulse-reset').click();
+    await waitFor(()=>q('#status').textContent.includes('сброшена'));assert.equal(resets,1);
+    assert.equal(q('#model').value,'chosen');assert.equal(q('.message-body').textContent,'keep me');
+    assert.equal(q('#file-strip a').download,'fixture.txt');
+    q('#new').click();assert.ok(q('#pulse-reset').hidden);
+  }finally{if(typeof window.close==='function')window.close();}
+});

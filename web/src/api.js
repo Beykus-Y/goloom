@@ -6,7 +6,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, {method = 'GET', body, signal, stream = false} = {}) {
+export async function api(path, {method = 'GET', body, signal, stream = false, keepalive = false} = {}) {
   const headers = {Accept: stream ? 'text/event-stream' : 'application/json'};
   if (method !== 'GET') {
     headers['X-GoLoom'] = '1';
@@ -15,7 +15,7 @@ export async function api(path, {method = 'GET', body, signal, stream = false} =
       body = JSON.stringify(body ?? {});
     }
   }
-  const response = await fetch('/api' + path, {method, body, signal, headers, credentials:'same-origin', cache:'no-store', redirect:'error'});
+  const response = await fetch('/api' + path, {method, body, signal, headers, keepalive, credentials:'same-origin', cache:'no-store', redirect:'error'});
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith('/auth/') && path !== '/me' && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('goloom:session-expired'));

@@ -38,7 +38,7 @@ func TestBrokerScopedPublication(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer b.Close()
-	payload, _ := json.Marshal(Request{u, c, "python_exec", "print('hello')"})
+	payload, _ := json.Marshal(Request{u, c, "python_exec", "print('hello')", nil})
 	call := func(bearer string) int {
 		r := httptest.NewRequest("POST", "/run", bytes.NewReader(payload))
 		r.Header.Set("Authorization", bearer)
@@ -81,7 +81,7 @@ func TestBrokerRejectsLinkedChat(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer b.Close()
-	bts, _ := json.Marshal(Request{u, c, "bash_exec", "echo ok"})
+	bts, _ := json.Marshal(Request{u, c, "bash_exec", "echo ok", nil})
 	r := httptest.NewRequest("POST", "/run", bytes.NewReader(bts))
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
@@ -101,5 +101,26 @@ func TestDockerInvocationOfflineAndUnprivileged(t *testing.T) {
 		if strings.Contains(args, mustNot) {
 			t.Fatal(mustNot)
 		}
+	}
+}
+
+func TestSourceSelectionNeverPublishesNestedOutput(t *testing.T) {
+	b := func(s string) File { return File{s, []byte("selected source")} }
+	if !validSourceSelection([]File{b("README.md")}, []File{b("src/dir/main.go")}) {
+		t.Fatal("valid selection rejected")
+	}
+	for _, sources := range [][]File{{b("src/a"), b("src/a")}, {b("src/a"), b("src/a/b")}, {b("README.md/a")}, {b("other/../outside")}, {b("nested/.git/token")}, {b("other/private\\path")}} {
+		if validSourceSelection([]File{b("README.md")}, sources) {
+			t.Fatal("invalid source selection accepted")
+		}
+	}
+	dir := t.TempDir()
+	root, e := os.OpenRoot(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer root.Close()
+	if e = publish(root, nil, []File{b("src/main.go")}); e == nil {
+		t.Fatal("published nested sandbox output")
 	}
 }

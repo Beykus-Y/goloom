@@ -56,3 +56,64 @@ edit("scheduler.js","3380aaabeef94c4ab9348fe0bcbbccd1088c00e833cebeb1450e70e0520
  // explicit GoLoom session must never attach its receipt to another owner's task.
  .replace("if (!matchedTask) {","if (!matchedTask && !/^[a-f0-9]{64}$/.test(resolvedSessionId)) {")
 );
+
+// Vision overlay: return pixels out-of-band from structuredContent as before,
+// but let the active bound worker re-read one small attachment, and report only
+// bounded transport metadata to its own request. No public media URL or store.
+function update(file,before,after) {
+ const p=join(dir,'src',file),old=readFileSync(p,'utf8');
+ if(old.split(before).length!==2)throw Error('vision overlay anchor mismatch in '+file);
+ writeFileSync(p,old.replace(before,after));
+}
+update('scheduler.js','  claimWork({',`  readTaskImage({taskId,index},identity) {
+    const {workerHash}=normalizeWorkerIdentity(identity);
+    const task=this.tasks.get(taskId);
+    if (!task || !workerHash || task.workerHash!==workerHash ||
+        !['claimed','waiting_tool'].includes(task.status)) {
+      throw makeError('No active attachment for this worker',403);
+    }
+    const img=Number.isInteger(index) && index>=0 && index<8 && collectTurnImages(task.messages)[index];
+    if (!img || !['image/png','image/jpeg','image/webp'].includes(img.mimeType) ||
+        !img.data || img.data.length>4*Math.ceil(28672/3) ||
+        Buffer.byteLength(img.data,'base64')>28672) throw makeError('Image not available',404);
+    task.goloomImageReads??=new Set();
+    if(task.goloomImageReads.has(index))throw makeError('Already re-read this image',409);
+    task.goloomImageReads.add(index);
+    return {taskId:task.taskId,index,_mcpImages:[img]};
+  }
+
+  reportImageBlocks(taskId,stage,blocks) {
+    const task=this.tasks.get(taskId);
+    if(!task?.goloomSync || !blocks.length || blocks.length>8 ||
+       !blocks.every(b=>b.mimeType==='image/jpeg'))return;
+    const bytes=blocks.reduce((n,b)=>n+Buffer.byteLength(b.data,'base64'),0);
+    if(bytes<1 || bytes>28672)return;
+    const meta={stage,count:blocks.length,bytes,mimeType:'image/jpeg'};
+    // Fixed fields only; never log content, identifiers, URL or bearer.
+    console.info('[goloom-media]',JSON.stringify(meta));
+    task.httpWaiter?.onDelta?.({type:'goloom_media',meta});
+  }
+
+  claimWork({`);
+update('chat-api.js',"if (typeof chunk === 'object' && chunk.type === 'reasoning')",`if (typeof chunk === 'object' && chunk.type === 'goloom_media') {
+            res.write('data: '+JSON.stringify({goloom_media:chunk.meta})+'\\n\\n');
+            return;
+          }
+          if (typeof chunk === 'object' && chunk.type === 'reasoning')`);
+edit('mcp-server.js','504c5e1cea3ca43ad9ade4eea7fb1cbcdf20d7cc0060b46ac49cb3fe73ce7016',s=>s
+ .replace("  '4. Milestone updates:", "  'Images: claim_work / wait_for_work return pixels in result.content image blocks, not structuredContent. In a JS tool runner, explicitly emit each image block with image(block). Never log or print the raw response or base64. If a promised image is absent, re-read it once using read_task_image for this task and index; if pixels are still unavailable, say so without guessing.',\n  '4. Milestone updates:")
+ .replace('  return okToolResult(result);',`  const wire=okToolResult(result), blocks=wire.content.filter(b=>b.type==='image');
+  if(blocks.length && ['claim_work','wait_for_work','read_task_image'].includes(toolName)) {
+    const hint="Inspect the actual image in this MCP result's content[]. In a JS tool runner, use image(block) for each type=image block. A filename or this note alone is not visual evidence. If absent, call read_task_image once for this active task and zero-based index.";
+    wire.structuredContent={...wire.structuredContent,imageCount:blocks.length,imageHandling:hint};
+    wire.content[0]={type:'text',text:JSON.stringify(wire.structuredContent)};
+    scheduler.reportImageBlocks(result.taskId,toolName==='read_task_image'?'mcp_reread':'mcp_built',blocks);
+  }
+  return wire;`)
+ .replace('  // 4. invoke_client_tool',`  mcpServer.tool('read_task_image','Re-read one image block of this active task, once per image index. Does not publish files.',
+    {taskId:z.string().min(1).max(128),index:z.number().int().min(0).max(7)},
+    {readOnlyHint:true,destructiveHint:false,idempotentHint:false,openWorldHint:false},
+    async(args,extra)=>{try{
+      return handleToolOutcome('read_task_image',args,scheduler.readTaskImage(args,extractWorkerIdentity(extra)),advisor);
+    }catch(err){return errToolResult(err,{toolName:'read_task_image',args,advisor});}});
+  // 4. invoke_client_tool`));

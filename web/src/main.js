@@ -7,10 +7,11 @@ import './style.css';
 
 const md = markdownRenderer(window);
 const app = document.querySelector('#app');
-const state = { version:null, user:null, chats:[], providers:[], active:null, busy:null, uploading:null, approvals:new Map(), epoch:0, view:0, loaded:true, drafts:new Map(), models:new Map() };
+const state = { version:null, user:null, chats:[], providers:[], active:null, busy:null, uploading:null, approvals:new Map(), epoch:0, view:0, loaded:true, drafts:new Map() };
 const pendingFiles = new Map(), runState = new Map(), observers = new Map(), catalog = new Map(), starting = new Set();
 const runStatus = {starting:'Запуск',running:'В работе',done:'Готово',failed:'Ошибка',cancelled:'Остановлено'};
-const currentBusy = () => starting.has(state.active) || runState.get(state.active)?.status==='running';
+const pulseResets = new Set();
+const currentBusy = () => pulseResets.has(state.active) || starting.has(state.active) || runState.get(state.active)?.status==='running';
 const activeFiles = id => pendingFiles.get(id) ?? [];
 function renderPending(){
   const box=q('#composer-files');box.replaceChildren();
@@ -150,6 +151,7 @@ function shell() {
             <button type="button" class="send" id="stop" aria-label="Остановить ответ" title="Остановить ответ" hidden>${icon('stop')}</button>
           </div>
         </form>
+        <button type="button" class="link-button" id="pulse-reset" hidden>Сбросить сессию Pulse</button>
         <p class="composer-hint">Enter — отправить · Shift + Enter — новая строка</p>
       </section>
       <section id="section-page" aria-label="Раздел" hidden></section>
@@ -207,6 +209,16 @@ function shell() {
     if (attachments.length) attachFiles(attachments);
   };
   q('#stop').onclick = async () => { const id=state.active, r=runState.get(id); if(!r || r.status!=='running')return; try{await api(chatPath(id)+'/runs/'+encodeURIComponent(r.id),{method:'DELETE'});}catch(e){if(state.active===id)showError(errors(e));}};
+  q('#pulse-reset').onclick=async()=>{
+    const id=state.active,epoch=state.epoch;
+    if(!id || currentBusy() || !confirm('Начать новую сессию Pulse в этом чате? Переписка, файлы и выбранная модель сохранятся.'))return;
+    pulseResets.add(id);syncSend();
+    try{
+      await api(chatPath(id)+'/pulse/reset',{method:'POST',body:{confirm:true}});
+      if(state.active===id && state.epoch===epoch)feedback(q('#status'),'Сессия Pulse сброшена. Следующее сообщение начнёт новую сессию Pulse.');
+    }catch(e){if(state.active===id && state.epoch===epoch)showError(e.status===409?'В чате выполняется задача. Дождитесь завершения и повторите.':errors(e));}
+    finally{if(state.epoch===epoch){pulseResets.delete(id);syncSend();}}
+  };
   q('#prompt').onkeydown = e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
@@ -214,9 +226,13 @@ function shell() {
     }
   };
   q('#prompt').oninput = e => state.drafts.set(state.active ?? '', e.target.value);
-  q('#model').oninput = e => state.models.set(q('#provider').value, e.target.value);
-  q('#provider').onchange = providerDefaults;
-  q('#pulse-provider').onchange = pulseDefaults;
+  for (const id of ['#model','#pulse-model']) {
+    q(id).oninput = () => rememberPreferences(true);
+    q(id).onchange = () => rememberPreferences(false);
+    q(id).onblur = () => flushPreferences(state.active);
+  }
+  q('#provider').onchange = () => { providerDefaults(); rememberPreferences(false); };
+  q('#pulse-provider').onchange = () => { pulseDefaults(); rememberPreferences(false); syncSend(); };
   pulseModels();
 }
 
@@ -293,7 +309,7 @@ async function start(user) {
   state.user = user;
   state.chats = []; state.providers = []; state.active = null; state.loaded = true; state.view=0;
   state.uploading=null; state.approvals.clear();
-  state.drafts.clear(); state.models.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
+  state.drafts.clear(); clearPreferences(); pulseResets.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
   const epoch = ++state.epoch;
   shell();
   renderChats(); renderProviders(); resetFeed();
@@ -372,11 +388,76 @@ function renderPulseEvent(output,data) {
   item.textContent=data.agent+' · '+data.model+' · '+label;
   if (data.state==='failed' && data.error) item.textContent+=' · '+providerError(data);
 }
-function providerDefaults() {
+// The draft at / is local. Saved chats get their choices in the initial chat list,
+// so navigating never waits for a preferences request or reuses another chat's DOM.
+let draftPreferences=null;
+const preferenceWrites=new Map();
+function clearPreferences() {
+  draftPreferences=null;
+  for(const entry of preferenceWrites.values()) clearTimeout(entry.timer);
+  preferenceWrites.clear();
+}
+function currentPreferences() {
+  const pid=q('#provider').value;
+  if(!pid)return null;
+  const p={provider_id:pid};
+  const m=q('#model').value.trim();
+  if(!q('#model').readOnly && m)p.model=m;
+  if(!q('#pulse-row').hidden && q('#pulse-provider').value){
+    p.pulse_provider_id=q('#pulse-provider').value;
+    if(q('#pulse-model').value.trim())p.pulse_model=q('#pulse-model').value.trim();
+  }
+  return p;
+}
+function rememberPreferences(debounce) {
+  const prefs=currentPreferences(), id=state.active;
+  if(!id){draftPreferences=prefs;return;}
+  if(!prefs)return;
+  const chat=state.chats.find(c=>c.id===id);
+  if(!chat)return;
+  chat.preferences=prefs;
+  const entry=preferenceWrites.get(id)??{epoch:state.epoch};
+  preferenceWrites.set(id,entry);entry.pending=prefs;
+  clearTimeout(entry.timer);
+  if(debounce)entry.timer=setTimeout(()=>flushPreferences(id),350);
+  else flushPreferences(id);
+}
+async function flushPreferences(id) {
+  const entry=preferenceWrites.get(id);
+  if(!entry||entry.saving||!entry.pending)return;
+  clearTimeout(entry.timer);entry.saving=true;
+  try {
+    while(entry.pending && entry.epoch===state.epoch && preferenceWrites.get(id)===entry){
+      const prefs=entry.pending;entry.pending=null;
+      try{await api(chatPath(id)+'/preferences',{method:'PUT',body:prefs,keepalive:true});}
+      catch(e){
+        if(!entry.pending){
+          entry.pending=prefs; // Retry on a subsequent edit, send or departure, not in a retry loop.
+          if(state.active===id && entry.epoch===state.epoch)showError('Модель чата не сохранена: '+errors(e));
+          break;
+        }
+      }
+    }
+  }finally{entry.saving=false;if(!entry.pending && preferenceWrites.get(id)===entry)preferenceWrites.delete(id);}
+}
+window.addEventListener('pagehide',()=>{for(const id of preferenceWrites.keys())flushPreferences(id);});
+function restorePreferences() {
+  const p=state.active==null?draftPreferences:state.chats.find(c=>c.id===state.active)?.preferences;
+  const list=q('#provider');
+  // Do not silently substitute another billed provider when access was revoked.
+  let unavailable=list.querySelector('[data-unavailable]');
+  if(unavailable)unavailable.remove();
+  if(p?.provider_id && !state.providers.some(v=>String(v.id)===p.provider_id)){
+    unavailable=new Option('Провайдер недоступен. Выберите другой','');unavailable.disabled=true;unavailable.dataset.unavailable='1';list.add(unavailable);list.value='';
+  }else if(p?.provider_id)list.value=p.provider_id;
+  else list.selectedIndex=0;
+  providerDefaults(p);
+}
+function providerDefaults(prefs=null) {
   const selected = q('#provider').value;
   const p = state.providers.find(provider => String(provider.id) === selected);
   const model = q('#model');
-  model.value = p?.shared ? (p.model ?? '') : state.models.get(selected) ?? p?.model ?? '';
+  model.value = p?.shared ? (p.model ?? '') : prefs?.model ?? p?.model ?? '';
   model.readOnly = Boolean(p?.shared);
   model.title = p?.shared ? 'Модель задана владельцем провайдера' : '';
   model.placeholder = p?.model || 'Модель по умолчанию';
@@ -394,18 +475,21 @@ function providerDefaults() {
   }
   q('#pulse-row').hidden=p?.kind===pulseKind || workers.options.length===1;
   resetPulse();
+  if(!q('#pulse-row').hidden && prefs?.pulse_provider_id && [...workers.options].some(o=>o.value===prefs.pulse_provider_id)){
+    workers.value=prefs.pulse_provider_id;pulseDefaults();
+    if(prefs.pulse_model)q('#pulse-model').value=prefs.pulse_model;
+  }
   syncSend();
 }
 function renderProviders() {
   const list = q('#provider');
-  const current = list.value;
   list.replaceChildren();
   for (const provider of state.providers) list.add(new Option(provider.name+(provider.shared ? ' · Общий' : ''),String(provider.id)));
   if (!list.options.length) {
     list.add(new Option('Нет провайдера',''));
-  } else if (Array.from(list.options).some(option => option.value === current)) list.value = current;
+  }
   list.disabled = !state.providers.length;
-  providerDefaults();
+  restorePreferences();
 }
 
 function resetFeed() {
@@ -455,8 +539,9 @@ async function openChat(id, {navigate=true,mode='push'}={}) {
   const epoch = state.epoch;
   const view = ++state.view;
   if (navigate) {setSection('chat'); syncURL(chatURL(id),mode);}
-  if (id!==state.active) resetPulse();
+  flushPreferences(state.active);
   state.active = id;
+  restorePreferences();
   state.loaded = false;
   drawer(false);
   showError('');
@@ -490,20 +575,24 @@ async function openChat(id, {navigate=true,mode='push'}={}) {
 function createChat({mode='push',focus=true,clear=true}={}) {
   if (!state.user) return;
   if (state.uploading && focus) return;
-  if (clear) state.drafts.delete('');
-  resetPulse();
+  flushPreferences(state.active);
+  if (clear) {state.drafts.delete(''); draftPreferences=null;}
   ++state.view; state.active=null; state.loaded=true;
+  restorePreferences();
   setSection('chat'); syncURL('/',mode);
   feedback(q('#status')); showError('');
   resetFeed(); renderChats(); syncSend();
   if (focus) q('#prompt').focus();
 }
 async function persistChat(title,{epoch,view,signal}={}) {
-  const chat=await api('/chats',{method:'POST',signal,body:{title}});
+  const prefs=currentPreferences();
+  const chat=await api('/chats',{method:'POST',signal,body:{title,...(prefs&&{preferences:prefs})}});
   if (epoch!==state.epoch) return null;
   state.chats.unshift(chat);
   if (view===state.view && state.active==null) {
     state.active=chat.id; ++state.view;
+    if(draftPreferences && JSON.stringify(draftPreferences)!==JSON.stringify(prefs))rememberPreferences(false);
+    draftPreferences=null;
     if (state.drafts.has('')) state.drafts.set(chat.id,state.drafts.get(''));
     state.drafts.delete('');
     resetFeed(); refreshFileStrip(chat.id);
@@ -521,6 +610,7 @@ async function removeChat(chat,button) {
       if (epoch!==state.epoch) return;
       state.chats=state.chats.filter(x=>x.id!==chat.id);
       state.drafts.delete(chat.id);
+      const writes=preferenceWrites.get(chat.id);if(writes)clearTimeout(writes.timer);preferenceWrites.delete(chat.id);
       if (state.active===chat.id) createChat({mode:'replace',focus:false,clear:false});
       else renderChats();
     } catch (e) {if (epoch===state.epoch) showError(errors(e));}
@@ -575,6 +665,9 @@ function syncSend() {
   q('#send').hidden = Boolean(stopping);
   q('#send').disabled = busy || Boolean(state.uploading) || !state.loaded || !q('#provider').value;
   q('#stop').hidden = !stopping;
+  const direct=state.providers.some(p=>String(p.id)===q('#provider').value && p.kind===pulseKind);
+  q('#pulse-reset').hidden=!state.active || (!direct && !q('#pulse-provider').value);
+  q('#pulse-reset').disabled=busy || Boolean(state.uploading) || !state.loaded;
   q('#new').disabled = Boolean(state.uploading);
   q('#attach').disabled = busy || Boolean(state.uploading) || !state.loaded;
 }
@@ -755,6 +848,11 @@ async function send(event) {
   const request={content:content||'Посмотри вложения.',provider_id,model:q('#model').readOnly?'':q('#model').value.trim()};
   if(files.length)request.attachments=files.map(x=>x.name);
   if(!q('#pulse-row').hidden && q('#pulse-provider').value){request.pulse_provider_id=q('#pulse-provider').value;request.pulse_model=q('#pulse-model').value.trim();}
+  if(startID){
+    const prefs=currentPreferences(), previous=state.chats.find(c=>c.id===startID)?.preferences;
+    if(JSON.stringify(previous)!==JSON.stringify(prefs))rememberPreferences(false);
+    else flushPreferences(startID);
+  }
   let id=startID;starting.add(id);pendingFiles.delete(id);renderPending();prompt.value='';state.drafts.delete(id??'');syncSend();showError('');
   try{
     if(id==null){id=await persistChat(Array.from(request.content.split('\n')[0]).slice(0,40).join(''),{epoch,view:initialView});if(id==null||epoch!==state.epoch)return;starting.add(id);}
@@ -1047,7 +1145,6 @@ function providerSettings(box,preset=null,note='') {
         try {
           await api('/providers/'+encodeURIComponent(provider.id),{method:'DELETE'});
           state.providers = state.providers.filter(x=>x.id !== provider.id);
-          state.models.delete(String(provider.id));
           renderProviders();
           if (box.isConnected) providerSettings(box,null,'Провайдер удалён.');
         } catch (e) { feedback(info,errors(e),'error'); }
@@ -1346,7 +1443,7 @@ function endSession(note='') {
   state.busy?.controller.abort(); state.busy = null;
   state.approvals.clear(); state.uploading=null;
   state.user = null; state.chats = []; state.providers = [];
-  state.drafts.clear(); state.models.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
+  state.drafts.clear(); clearPreferences(); pulseResets.clear(); pendingFiles.clear(); runState.clear(); observers.clear(); starting.clear(); catalog.clear();
   loginPage('login',note);
 }
 window.addEventListener('goloom:session-expired',()=>{

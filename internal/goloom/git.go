@@ -48,9 +48,10 @@ type gitState struct {
 	Manifest           map[string]string
 }
 type gitChange struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	data   []byte
+	Name     string `json:"name"`
+	Status   string `json:"status"`
+	data     []byte
+	original string
 }
 type gitStatus struct {
 	Repo         string      `json:"repo"`
@@ -290,9 +291,12 @@ func (a *App) gitImport(w http.ResponseWriter, r *http.Request, u user) {
 }
 
 func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch string) (map[string]any, int, error) {
-	var bound bool
-	if e := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM git_workspaces WHERE user_id=$1 AND chat_id=$2)`, u.ID, c).Scan(&bound); e != nil {
+	var bound, owned bool
+	if e := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM chats WHERE user_id=$1 AND id=$2),EXISTS(SELECT 1 FROM git_workspaces WHERE chat_id=$2)`, u.ID, c).Scan(&owned, &bound); e != nil {
 		return nil, 500, errors.New("Could not inspect workflow")
+	}
+	if !owned {
+		return nil, 404, errors.New("Chat not found")
 	}
 	if bound {
 		return nil, 409, errors.New("Use a new chat for another GitHub snapshot")
@@ -314,7 +318,7 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 			continue
 		}
 		manifest[f.Path] = ""
-		if f.Type != "blob" || f.Mode != "100644" || !gitSHA.MatchString(f.SHA) || f.Size < 0 || f.Size > gitBlobLimit || total+f.Size > gitImportBudget || len(data) >= gitMaxEntries {
+		if !sourceVisible(f.Path) || f.Type != "blob" || f.Mode != "100644" || !gitSHA.MatchString(f.SHA) || f.Size < 0 || f.Size > gitBlobLimit || total+f.Size > gitImportBudget || len(data) >= gitMaxEntries {
 			continue
 		}
 		raw, e := a.gitBlob(ctx, key, repo, f.SHA)
@@ -329,7 +333,16 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 		total += len(raw)
 	}
 	if len(data) == 0 {
-		return nil, 422, errors.New("No eligible top-level regular files found")
+		hasDir := false
+		for _, entry := range entries {
+			if sourceFolder(entry) && sourcePath(entry.Path) && !strings.Contains(entry.Path, "/") {
+				hasDir = true
+				break
+			}
+		}
+		if !hasDir {
+			return nil, 422, errors.New("No eligible regular files or directories found")
+		}
 	}
 	dir := u.ID + "/" + c
 	unlock := a.lockWorkspace(c)
@@ -378,7 +391,7 @@ func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	}
 	return s, nil
 }
-func (a *App) previewGit(owner, c string, s gitState) (gitStatus, error) {
+func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitStatus, error) {
 	out := gitStatus{Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
 	dir := owner + "/" + c
 	entries, e := a.fileEntries(dir)
@@ -423,6 +436,35 @@ func (a *App) previewGit(owner, c string, s gitState) (gitStatus, error) {
 			return out, errors.New("Changed files exceed the Git upload limit")
 		}
 	}
+	rows, e := a.db.Query(ctx, `SELECT e.path,e.base_blob,e.body FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 AND w.head=$3 ORDER BY e.path`, owner, c, s.Head)
+	if e != nil {
+		return out, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, oid string
+		var raw []byte
+		if e := rows.Scan(&name, &oid, &raw); e != nil {
+			return out, e
+		}
+		if !sourcePath(name) || !strings.Contains(name, "/") || !gitSHA.MatchString(oid) || !sourceText(raw) {
+			return out, errors.New("invalid nested source edit")
+		}
+		if blobID(raw) == oid {
+			continue
+		}
+		total += len(raw)
+		if total > gitImportBudget {
+			return out, errors.New("Changed files exceed the Git upload limit")
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", name, len(raw))
+		h.Write(raw)
+		out.Changes = append(out.Changes, gitChange{Name: name, Status: "modified", data: raw, original: oid})
+	}
+	if e = rows.Err(); e != nil {
+		return out, e
+	}
+
 	out.PreviewID = hex.EncodeToString(a.mac("goloom/git-preview/v1:" + hex.EncodeToString(h.Sum(nil))))
 	return out, nil
 }
@@ -438,20 +480,29 @@ func (a *App) gitStatus(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 404, "No enabled GitHub workspace snapshot")
 		return
 	}
-	p, e := a.previewGit(u.ID, c, s)
+	p, e := a.previewGit(r.Context(), u.ID, c, s)
 	if e != nil {
 		fail(w, 400, e.Error())
 		return
 	}
 	reply(w, 200, p)
 }
+
+// Keep the exact human review path available for any newly supported nested write.
+func reviewableGitDiff(old, updated []byte) bool {
+	return len(old)+len(updated) <= 64<<10 &&
+		bytes.Count(old, []byte{'\n'})+bytes.Count(updated, []byte{'\n'}) <= 1500 &&
+		utf8.Valid(old) && utf8.Valid(updated) &&
+		bytes.IndexByte(old, 0) < 0 && bytes.IndexByte(updated, 0) < 0
+}
+
 func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 	c, ok := a.ownsChat(w, r, u)
 	if !ok {
 		return
 	}
 	n := r.URL.Query().Get("name")
-	if !fileName(n) {
+	if !fileName(n) && !sourcePath(n) {
 		fail(w, 400, "Invalid file name")
 		return
 	}
@@ -462,7 +513,7 @@ func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 404, "No enabled GitHub workspace snapshot")
 		return
 	}
-	p, e := a.previewGit(u.ID, c, s)
+	p, e := a.previewGit(r.Context(), u.ID, c, s)
 	if e != nil {
 		fail(w, 400, e.Error())
 		return
@@ -472,7 +523,11 @@ func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 			continue
 		}
 		var old []byte
-		if sha := s.Manifest[n]; sha != "" {
+		sha := s.Manifest[n]
+		if ch.original != "" {
+			sha = ch.original
+		}
+		if sha != "" {
 			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			defer cancel()
 			key, e := a.gitKey(ctx, u.ID)
@@ -491,7 +546,7 @@ func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 			}
 		}
 		// Diff complexity is bounded independently of normal file limits.
-		if len(old)+len(ch.data) > 64<<10 || bytes.Count(old, []byte{'\n'})+bytes.Count(ch.data, []byte{'\n'}) > 1500 || !utf8.Valid(old) || !utf8.Valid(ch.data) || bytes.IndexByte(old, 0) >= 0 || bytes.IndexByte(ch.data, 0) >= 0 {
+		if !reviewableGitDiff(old, ch.data) {
 			fail(w, 422, "Text diff unavailable for this file")
 			return
 		}
@@ -579,7 +634,7 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 404, "No enabled GitHub workspace snapshot")
 		return
 	}
-	p, e := a.previewGit(u.ID, c, s)
+	p, e := a.previewGit(r.Context(), u.ID, c, s)
 	if e != nil {
 		fail(w, 400, e.Error())
 		return
@@ -593,20 +648,55 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "Configure a GitHub access token to commit")
 		return
 	}
+	// Recheck the original pinned blob. An unavailable diff must never turn
+	// the checkbox into consent to publish unseen nested changes.
+	publicChecked := false
+	for _, ch := range p.Changes {
+		if ch.original == "" || ch.Status != "modified" || !strings.Contains(ch.Name, "/") {
+			continue
+		}
+		if !publicChecked {
+			if err := a.gitPublic(ctx, key, s.Repo); err != nil {
+				fail(w, 409, err.Error())
+				return
+			}
+			publicChecked = true
+		}
+		old, err := a.gitBlob(ctx, key, s.Repo, ch.original)
+		if err != nil || !reviewableGitDiff(old, ch.data) {
+			fail(w, 422, "Text diff unavailable for this file")
+			return
+		}
+	}
 	head, e := a.commitGit(ctx, key, s, in.Message, p.Changes)
 	if e != nil {
 		fail(w, 409, e.Error())
 		return
 	}
 	for _, ch := range p.Changes {
-		if ch.Status == "new" || ch.Status == "modified" {
+		if !strings.Contains(ch.Name, "/") && (ch.Status == "new" || ch.Status == "modified") {
 			s.Manifest[ch.Name] = blobID(ch.data)
 		}
 	}
 	b, _ := json.Marshal(s.Manifest)
 	ctxSave, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancelSave()
-	if _, e = a.db.Exec(ctxSave, `UPDATE git_workspaces SET head=$1,manifest=$2 WHERE user_id=$3 AND chat_id=$4 AND head=$5`, head, b, u.ID, c, s.Head); e != nil {
+	tx, e := a.db.Begin(ctxSave)
+	if e == nil {
+		defer tx.Rollback(ctxSave)
+		tag, err := tx.Exec(ctxSave, `UPDATE git_workspaces SET head=$1,manifest=$2 WHERE user_id=$3 AND chat_id=$4 AND head=$5`, head, b, u.ID, c, s.Head)
+		e = err
+		if e == nil && tag.RowsAffected() != 1 {
+			e = errors.New("snapshot changed")
+		}
+		if e == nil {
+			_, e = tx.Exec(ctxSave, `DELETE FROM git_source_edits WHERE chat_id=$1`, c)
+		}
+		if e == nil {
+			e = tx.Commit(ctxSave)
+		}
+	}
+	if e != nil {
 		reply(w, 200, map[string]string{"commit": head, "warning": "GitHub commit succeeded; local snapshot could not be updated. Import into a new workspace."})
 		return
 	}

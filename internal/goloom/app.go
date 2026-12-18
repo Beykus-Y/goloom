@@ -178,6 +178,7 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS users (id text PRIMARY KEY, email text UNIQUE NOT NULL, password_hash bytea NOT NULL, instructions text NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS sessions (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at timestamptz NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS chats (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, title text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
+		`ALTER TABLE chats ADD COLUMN IF NOT EXISTS model_preferences jsonb`,
 		`CREATE INDEX IF NOT EXISTS chats_owner ON chats (user_id,created_at)`,
 		`CREATE TABLE IF NOT EXISTS messages (seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, id text UNIQUE NOT NULL, chat_id text NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role text NOT NULL CHECK (role IN ('user','assistant')), content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 		`CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id,seq)`,
@@ -186,9 +187,11 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS provider_model_choices (owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider_id text NOT NULL REFERENCES providers(id) ON DELETE CASCADE, models jsonb NOT NULL DEFAULT '[]', PRIMARY KEY(owner_id,provider_id))`,
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS git_source_edits(chat_id text NOT NULL REFERENCES git_workspaces(chat_id) ON DELETE CASCADE,path text NOT NULL,base_blob text NOT NULL,body bytea NOT NULL CHECK(octet_length(body)<=262144),PRIMARY KEY(chat_id,path))`,
 		`CREATE TABLE IF NOT EXISTS memories (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 	}
 	statements = append(statements, runSchema...)
+	statements = append(statements, pulseGenerationSchema, legacyLeaseSchema)
 	for _, s := range statements {
 		if _, err = tx.Exec(ctx, s); err != nil {
 			return err
@@ -230,6 +233,8 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/chats", a.auth(a.chats))
 	m.Handle("POST /api/chats", a.auth(a.createChat))
 	m.Handle("DELETE /api/chats/{chat}", a.auth(a.deleteChat))
+	m.Handle("POST /api/chats/{chat}/pulse/reset", a.auth(a.resetChatPulse))
+	m.Handle("PUT /api/chats/{chat}/preferences", a.auth(a.saveChatPreferences))
 	m.Handle("GET /api/chats/{chat}/messages", a.auth(a.messages))
 	m.Handle("POST /api/chats/{chat}/messages", a.auth(a.stream))
 	m.Handle("GET /api/providers", a.auth(a.providers))

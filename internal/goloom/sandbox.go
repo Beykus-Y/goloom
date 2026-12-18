@@ -93,11 +93,44 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	if e := a.workspace.MkdirAll(u.ID+"/"+chat, 0700); e != nil {
 		return out, 500, errors.New("Could not initialize workspace")
 	}
+	// Source view is explicitly selected by file_read/file_edit and copied by value into
+	// tmpfs. The broker never receives repo credentials, host paths or a host mount.
+	type source struct {
+		Name string `json:"name"`
+		Data []byte `json:"data"`
+	}
+	var files []source
+	rows, e := a.db.Query(ctx, `SELECT w.repo,e.path,e.body FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
+	if e != nil {
+		return out, 500, errors.New("Could not load sandbox source selection")
+	}
+	defer rows.Close()
+	used := 0
+	for rows.Next() {
+		var repo string
+		var f source
+		if e := rows.Scan(&repo, &f.Name, &f.Data); e != nil {
+			return out, 500, errors.New("Could not load sandbox source selection")
+		}
+		if !a.cfg.gitRepos[repo] {
+			continue
+		}
+		used += len(f.Data)
+		if len(files) >= gitMaxEntries || used > gitImportBudget || !strings.Contains(f.Name, "/") || !sourcePath(f.Name) || !sourceText(f.Data) {
+			return out, 422, errors.New("Invalid sandbox source selection")
+		}
+		files = append(files, f)
+	}
+	if rows.Err() != nil {
+		return out, 500, errors.New("Could not load sandbox source selection")
+	}
+	rows.Close()
 	payload, _ := json.Marshal(struct {
-		UserID string `json:"user_id"`
-		ChatID string `json:"chat_id"`
+		UserID  string   `json:"user_id"`
+		ChatID  string   `json:"chat_id"`
+		Sources []source `json:"sources,omitempty"`
 		sandboxRequest
-	}{u.ID, chat, input})
+	}{u.ID, chat, files, input})
 	request, e := http.NewRequestWithContext(ctx, "POST", "http://sandbox/run", bytes.NewReader(payload))
 	if e != nil {
 		return out, 500, errors.New("Could not create sandbox request")
@@ -110,6 +143,9 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		if res.StatusCode == 409 {
+			return out, 409, errors.New("Pinned sandbox image did not confirm the source selection; rebuild the worker image and update the broker image ID")
+		}
 		if res.StatusCode == 429 || res.StatusCode == 503 {
 			return out, res.StatusCode, errors.New("Sandbox is busy or unavailable")
 		}

@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
 import {once} from 'node:events';
+import {spawnSync} from 'node:child_process';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {deflateSync,inflateSync,crc32} from 'node:zlib';
@@ -53,29 +54,63 @@ try {
   const token=await authorizeTestWorker(); assert.ok(token);
   const _meta={'openai/session':'fixture-session',windowId:'fixture-window','io.modelcontextprotocol/protocolVersion':'2026-07-28'};
   let id=0;
-  async function rpc(name,args) {
+  async function jsonrpc(method,params) {
     const res=await request('/mcp',{method:'POST',headers:{...json,Authorization:'Bearer '+token,'mcp-protocol-version':'2026-07-28'},
-      body:JSON.stringify({jsonrpc:'2.0',id:++id,method:'tools/call',params:{name,arguments:args,_meta}})});
-    assert.equal(res.status,200);const result=(await res.json()).result;
-    assert.ok(result && !result.isError && result.resultType==='complete','unexpected Dot MCP result');return result;
+      body:JSON.stringify({jsonrpc:'2.0',id:++id,method,params})});
+    assert.equal(res.status,200);const obj=await res.json();assert.ok(obj.result,'unexpected Dot MCP JSON-RPC response');
+    return obj.result;
   }
-  // Random pixels are not present in the prompt or filename. Verify decoded bytes, not a filename/placeholder.
-  const pixels=randomBytes(6), raw=png(pixels), data=raw.toString('base64');
-  const get=rpc('wait_for_work',{agentName:'pr_warm_transport',executionModel:'gpt-6.2-astra',reasoningEffort:'high'});
-  const post=request('/v1/chat/completions',{method:'POST',headers:{...json,Authorization:'Bearer '+cfg.API_KEY,'X-Session-Id':'synthetic-media'},
-    body:JSON.stringify({model:'gpt-6.2-astra',reasoning_effort:'high',messages:[{role:'user',content:[
-      {type:'text',text:'Inspect the attached fixture'},{type:'image',mimeType:'image/png',data}]}]})});
-  const [delivery,response]=await Promise.all([get.then(async r=>{
+  async function rpc(name,args,meta=_meta,expectedError=false) {
+    const result=await jsonrpc('tools/call',{name,arguments:args,_meta:meta});
+    assert.equal(result.isError===true,expectedError,'unexpected tool result: '+name);
+    assert.equal(result.resultType,'complete');return result;
+  }
+  assert.ok((await jsonrpc('tools/list',{_meta})).tools.some(t=>t.name==='read_task_image'));
+  const model='gpt-6.2-astra', args={agentName:'pr_warm_transport',executionModel:model,reasoningEffort:'high'};
+  const sid=randomBytes(32).toString('hex'), tools=randomBytes(32).toString('hex');
+  const post=content=>request('/v1/chat/completions',{method:'POST',headers:{...json,Authorization:'Bearer '+cfg.API_KEY,'X-Session-Id':sid},
+    body:JSON.stringify({model,stream:true,reasoning_effort:'high',goloom_sync:{next:randomBytes(16).toString('hex'),tools},
+      messages:[{role:'user',content}]})});
+  // New private control each run: no palette, filename hints or answer in text.
+  // PNG byte-for-byte, followed by JPEG (same type sent by GoLoom raster()).
+  const pixels=randomBytes(6), raw=png(pixels);
+  const jpeg=spawnSync('ffmpeg',['-hide_banner','-loglevel','error','-i','pipe:0','-frames:v','1','-threads','1','-c:v','mjpeg','-f','image2pipe','pipe:1'],{input:raw,maxBuffer:16384});
+  assert.equal(jpeg.status,0,'ffmpeg is required for JPEG path');
+  for(const [mime,bytes] of [['image/png',raw],['image/jpeg',jpeg.stdout],[null,null]]) {
+    const wait=rpc('wait_for_work',args), content=[{type:'text',text:'Inspect the attached fixture, if any'}];
+    const data=bytes?.toString('base64');
+    if(data)content.push({type:'image',mimeType:mime,data});
+    const http=post(content), r=await wait;
     assert.equal(r.structuredContent.action,'execute');
-    const images=r.content.filter(b=>b.type==='image');assert.equal(images.length,1);assert.equal(images[0].mimeType,'image/png');
-    const got=Buffer.from(images[0].data,'base64');assert.deepEqual(got,raw);
-    assert.deepEqual(inflateSync(got.subarray(41,41+got.readUInt32BE(33))).subarray(1),pixels);
-    assert.ok(!JSON.stringify(r.structuredContent).includes(data),'duplicate base64 in structuredContent');
-    return rpc('deliver_work',{taskId:r.structuredContent.taskId,text:'verified locally'});
-  }),post]);
-  assert.equal(delivery.structuredContent.delivered,true);
-  assert.equal(response.status,200);assert.equal((await response.json()).choices[0].message.content,'verified locally');
-  console.log('PASS: real local Relay POST /v1/chat/completions → authenticated /mcp wait_for_work produced binary image/png; random pixels verified. Hosted Dots vision not tested.');
+    const taskId=r.structuredContent.taskId,images=r.content.filter(b=>b.type==='image');
+    const reread={taskId,index:0};
+    if(mime){
+      assert.equal(images.length,1);assert.equal(images[0].mimeType,mime);
+      const got=Buffer.from(images[0].data,'base64');assert.deepEqual(got,bytes);
+      if(mime==='image/png')assert.deepEqual(inflateSync(got.subarray(41,41+got.readUInt32BE(33))).subarray(1),pixels);
+      assert.equal(r.structuredContent.imageCount,1);
+      assert.ok(r.content.filter(b=>b.type==='text').every(b=>!b.text.includes(data)));
+      assert.ok(!JSON.stringify(r.structuredContent).includes(data));
+      const foreign=await rpc('read_task_image',reread,{..._meta,windowId:'foreign'},true);
+      assert.equal(foreign.content.filter(b=>b.type==='image').length,0);
+      assert.ok(!JSON.stringify(foreign).includes(data));
+      const again=await rpc('read_task_image',reread);
+      assert.deepEqual(again.content.filter(b=>b.type==='image'),images);
+      assert.ok(!JSON.stringify(again.structuredContent).includes(data));
+      await rpc('read_task_image',reread,_meta,true);
+    }else{
+      assert.equal(images.length,0);assert.equal(r.structuredContent.imageCount,undefined);
+      await rpc('read_task_image',reread,_meta,true);
+    }
+    const delivered=await rpc('deliver_work',{taskId,text:'fixture complete'});
+    assert.equal(delivered.structuredContent.delivered,true);
+    const response=await http;assert.equal(response.status,200);const chunks=await response.text();
+    assert.match(chunks,/fixture complete/);
+    const acks=chunks.split('\n').filter(l=>l.startsWith('data: {')).map(l=>JSON.parse(l.slice(6)).goloom_media).filter(Boolean);
+    assert.deepEqual(acks,mime==='image/jpeg'?['mcp_built','mcp_reread'].map(stage=>({stage,count:1,bytes:bytes.length,mimeType:mime})):[]);
+    await rpc('read_task_image',reread,_meta,true); // cannot revive a finished lease
+  }
+  console.log('PASS real Relay → Dot MCP: random PNG pixels; JPEG binary + two SSE receipts; image-free control, discovery, cross-worker/duplicate/finished reads denied. Hosted Dots vision not tested.');
 } finally {
   app.scheduler.close();server.close();server.closeAllConnections();db.close();
 }

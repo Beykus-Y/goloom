@@ -18,9 +18,10 @@ import (
 )
 
 type chat struct {
-	LastRun *runInfo `json:"last_run,omitempty"`
-	ID      string   `json:"id"`
-	Title   string   `json:"title"`
+	Preferences *modelPreferences `json:"preferences,omitempty"`
+	LastRun     *runInfo          `json:"last_run,omitempty"`
+	ID          string            `json:"id"`
+	Title       string            `json:"title"`
 }
 type message struct {
 	ID        string      `json:"id"`
@@ -71,7 +72,7 @@ func (a *App) ownsChat(w http.ResponseWriter, r *http.Request, u user) (string, 
 	return c, true
 }
 func (a *App) chats(w http.ResponseWriter, r *http.Request, u user) {
-	rows, e := a.db.Query(r.Context(), `SELECT c.id,c.title,COALESCE(sr.id,''),COALESCE(sr.status,''),COALESCE(sr.model,'') FROM chats c LEFT JOIN LATERAL (SELECT r.id,r.model,`+visibleRunStatus+` AS status FROM chat_runs r WHERE r.chat_id=c.id ORDER BY r.created_at DESC LIMIT 1) sr ON true WHERE c.user_id=$1 ORDER BY c.created_at DESC LIMIT 300`, u.ID)
+	rows, e := a.db.Query(r.Context(), `SELECT c.id,c.title,c.model_preferences,COALESCE(sr.id,''),COALESCE(sr.status,''),COALESCE(sr.model,'') FROM chats c LEFT JOIN LATERAL (SELECT r.id,r.model,`+visibleRunStatus+` AS status FROM chat_runs r WHERE r.chat_id=c.id ORDER BY r.created_at DESC LIMIT 1) sr ON true WHERE c.user_id=$1 ORDER BY c.created_at DESC LIMIT 300`, u.ID)
 	if e != nil {
 		fail(w, 500, "Could not load chats")
 		return
@@ -81,7 +82,8 @@ func (a *App) chats(w http.ResponseWriter, r *http.Request, u user) {
 	for rows.Next() {
 		var c chat
 		var run runInfo
-		if rows.Scan(&c.ID, &c.Title, &run.ID, &run.Status, &run.Model) != nil {
+		var prefs []byte
+		if rows.Scan(&c.ID, &c.Title, &prefs, &run.ID, &run.Status, &run.Model) != nil || (prefs != nil && json.Unmarshal(prefs, &c.Preferences) != nil) {
 			fail(w, 500, "Could not load chats")
 			return
 		}
@@ -103,6 +105,9 @@ func (a *App) createChat(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	c.LastRun = nil
+	if c.Preferences != nil && !a.validPreferences(w, r, u, c.Preferences) {
+		return
+	}
 	c.Title = strings.TrimSpace(c.Title)
 	if c.Title == "" {
 		c.Title = "New chat"
@@ -112,7 +117,7 @@ func (a *App) createChat(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	c.ID = id()
-	tag, e := a.db.Exec(r.Context(), `INSERT INTO chats(id,user_id,title) SELECT $1,$2,$3 WHERE (SELECT count(*) FROM chats WHERE user_id=$2)<300`, c.ID, u.ID, c.Title)
+	tag, e := a.db.Exec(r.Context(), `INSERT INTO chats(id,user_id,title,model_preferences) SELECT $1,$2,$3,$4::jsonb WHERE (SELECT count(*) FROM chats WHERE user_id=$2)<300`, c.ID, u.ID, c.Title, c.Preferences)
 	if e != nil {
 		fail(w, 500, "Could not create chat")
 		return

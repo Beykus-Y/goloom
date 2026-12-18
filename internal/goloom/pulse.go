@@ -23,15 +23,19 @@ const pulseTimeout = 12 * time.Minute
 var workerLabel = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 
 type pulseTeam struct {
-	relay providerAccess
-	model string
+	generation int64
+	relay      providerAccess
+	model      string
 }
 
 // Both the session namespace and the credential are server-controlled.
 // A model can only select a short worker label inside this chat.
-func (a *App) pulseSession(uid, chat, providerID string, revision int64, model, label string) string {
+func (a *App) pulseSession(uid, chat, providerID string, revision int64, model, label string, generation ...int64) string {
 	h := hmac.New(sha256.New, a.cfg.sessionKey)
 	fmt.Fprintf(h, "goloom-pulse-v1\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s", uid, chat, providerID, revision, model, label)
+	if len(generation) > 0 && generation[0] > 0 {
+		fmt.Fprintf(h, "\x00reset:%d", generation[0])
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -215,7 +219,7 @@ func (a *App) delegatePulse(ctx context.Context, u user, chat string, team *puls
 	if err != nil {
 		return "", errors.New("Could not use provider credential")
 	}
-	session := a.pulseSession(u.ID, chat, p.id, p.revision, team.model, "worker/"+job.Agent)
+	session := a.pulseSession(u.ID, chat, p.id, p.revision, team.model, "worker/"+job.Agent, team.generation)
 	messages := []completionMessage{
 		{Role: "system", Content: "You are a delegated worker. Return the result as text to the coordinator. Do not perform external actions or request tools."},
 		{Role: "user", Content: job.Task},

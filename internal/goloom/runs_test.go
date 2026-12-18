@@ -22,6 +22,7 @@ func TestPostgresDurableCloseDeltaAndCold(t *testing.T) {
 	}
 	defer a.Close()
 	var calls atomic.Int32
+	var firstSession atomic.Value
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -51,6 +52,7 @@ func TestPostgresDurableCloseDeltaAndCold(t *testing.T) {
 		last := req.Messages[len(req.Messages)-1].Content
 		switch n {
 		case 1:
+			firstSession.Store(r.Header.Get("X-Session-Id"))
 			close(entered)
 			<-release
 			if req.Sync.Parent != "" || len(req.Tools) == 0 || last != "first user" {
@@ -67,6 +69,10 @@ func TestPostgresDurableCloseDeltaAndCold(t *testing.T) {
 		case 4:
 			if req.Sync.Parent != "" || len(req.Tools) == 0 || len(req.Messages) < 4 || last != "third user" {
 				t.Error("cold worker did not receive bootstrap")
+			}
+		case 5:
+			if sid := r.Header.Get("X-Session-Id"); sid == "" || sid == firstSession.Load() || req.Sync.Parent != "" || len(req.Tools) == 0 || len(req.Messages) < 4 || last != "after reset" {
+				t.Error("reset did not start a fresh bootstrapped worker")
 			}
 		default:
 			t.Errorf("unexpected model replay %d", n)
@@ -157,6 +163,16 @@ func TestPostgresDurableCloseDeltaAndCold(t *testing.T) {
 	if db.QueryRow(ctx, `SELECT last_synced_message_id FROM pulse_session_sync WHERE chat_id=$1`, c.ID).Scan(&cursor) != nil || cursor != latestSeq {
 		t.Fatal("cursor did not acknowledge assistant", cursor, latestSeq)
 	}
+	apiAccess(t, h, "POST", "/api/chats/"+c.ID+"/pulse/reset", `{"confirm":true}`, cookie, 204)
+	resetRun := parseAccess[runInfo](t, apiAccess(t, h, "POST", path, body("after reset"), cookie, 202))
+	await(resetRun)
+	if calls.Load() != 5 {
+		t.Fatal("reset replayed a task")
+	}
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM messages WHERE chat_id=$1`, c.ID).Scan(&count); err != nil || count != 8 {
+		t.Fatal("reset damaged history", count, err)
+	}
+
 }
 func parseCookie(t *testing.T, h http.Handler, email string) *http.Cookie {
 	t.Helper()

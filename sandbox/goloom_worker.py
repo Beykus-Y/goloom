@@ -31,8 +31,12 @@ def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def collect():
-    entries = list(itertools.islice(os.scandir(WORK), FILE_COUNT + 1))
+def collect(source_roots=()):
+    # At most 48 additional top-level source directories exist before the command.
+    entries = list(itertools.islice(os.scandir(WORK), FILE_COUNT + len(source_roots) + 1))
+    if len(entries) > FILE_COUNT + len(source_roots):
+        raise ValueError("Too many generated entries")
+    entries = [e for e in entries if e.name not in source_roots]
     if len(entries) > FILE_COUNT:
         raise ValueError("Too many generated entries")
     files = []
@@ -80,6 +84,29 @@ def main():
             raise ValueError("Input file limit")
         with (WORK / name).open("xb") as handle:
             handle.write(data)
+    # Nested source is read-only from GoLoom's perspective: writes are disposable;
+    # persistent changes still go through exact file_edit and human Git review.
+    sources = req.get("sources") or []
+    if len(sources) > 48:
+        raise ValueError("Source file count")
+    source_bytes = 0
+    top_names = {f["name"] for f in files}
+    for f in sources:
+        name = f["name"]
+        if not isinstance(name, str) or len(name.encode()) > 360:
+            raise ValueError("Invalid source name")
+        parts = name.split("/")
+        if not (2 <= len(parts) <= 8) or parts[0] in top_names or not all(
+                name_ok(p) and len(p.encode()) <= 96 and not p.endswith(".") for p in parts):
+            raise ValueError("Invalid source path")
+        data = base64.b64decode(f["data"], validate=True)
+        source_bytes += len(data)
+        if len(data) > 262144 or source_bytes > 4 << 20 or source_bytes + total > TOTAL_LIMIT:
+            raise ValueError("Source input limit")
+        dst = WORK.joinpath(*parts)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with dst.open("xb") as handle:
+            handle.write(data)
     with tempfile.TemporaryFile(dir="/tmp") as out, tempfile.TemporaryFile(dir="/tmp") as err:
         p = subprocess.Popen(program, cwd=WORK, stdin=subprocess.PIPE, stdout=out,
                              stderr=err, start_new_session=True, preexec_fn=limits,
@@ -101,11 +128,15 @@ def main():
         output = out.read(OUT_LIMIT + 1)
         err.seek(0)
         errors = err.read(OUT_LIMIT + 1)
-    print(json.dumps({"stdout": output[:OUT_LIMIT].decode("utf-8", errors="replace"),
-                      "stderr": errors[:OUT_LIMIT].decode("utf-8", errors="replace"),
-                      "exit_code": code, "truncated": len(output) > OUT_LIMIT or len(errors) > OUT_LIMIT,
-                      "files": collect() if code == 0 else []}, ensure_ascii=False,
-                     separators=(",", ":")))
+    result = {"stdout": output[:OUT_LIMIT].decode("utf-8", errors="replace"),
+              "stderr": errors[:OUT_LIMIT].decode("utf-8", errors="replace"),
+              "exit_code": code, "truncated": len(output) > OUT_LIMIT or len(errors) > OUT_LIMIT,
+              "files": collect({f["name"].split("/", 1)[0] for f in sources}) if code == 0 else []}
+    # Avoid breaking older brokers on jobs that do not use the source bridge.
+    if sources:
+        result["source_files_loaded"] = len(sources)
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
 
 
 if __name__ == "__main__":

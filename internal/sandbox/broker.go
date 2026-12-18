@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -32,31 +33,34 @@ const (
 var idPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 type Request struct {
-	User   string `json:"user_id"`
-	Chat   string `json:"chat_id"`
-	Tool   string `json:"tool"`
-	Source string `json:"source"`
+	User    string `json:"user_id"`
+	Chat    string `json:"chat_id"`
+	Tool    string `json:"tool"`
+	Source  string `json:"source"`
+	Sources []File `json:"sources,omitempty"`
 }
 type File struct {
 	Name string `json:"name"`
 	Data []byte `json:"data"`
 }
 type Input struct {
-	Tool   string `json:"tool"`
-	Source string `json:"source"`
-	Files  []File `json:"files"`
+	Tool    string `json:"tool"`
+	Source  string `json:"source"`
+	Files   []File `json:"files"`
+	Sources []File `json:"sources,omitempty"`
 }
 type FileInfo struct {
 	Name string `json:"name"`
 	Size int    `json:"size"`
 }
 type Result struct {
-	Stdout    string     `json:"stdout"`
-	Stderr    string     `json:"stderr"`
-	ExitCode  int        `json:"exit_code"`
-	Truncated bool       `json:"truncated"`
-	Files     []File     `json:"files,omitempty"`
-	Changed   []FileInfo `json:"changed_files,omitempty"`
+	Stdout        string     `json:"stdout"`
+	Stderr        string     `json:"stderr"`
+	ExitCode      int        `json:"exit_code"`
+	Truncated     bool       `json:"truncated"`
+	Files         []File     `json:"files,omitempty"`
+	Changed       []FileInfo `json:"changed_files,omitempty"`
+	SourcesLoaded int        `json:"source_files_loaded,omitempty"`
 }
 type Runner interface {
 	Run(context.Context, Input) (Result, error)
@@ -128,6 +132,46 @@ func readInputs(root *os.Root) ([]File, error) {
 		out = append(out, File{entry.Name(), data})
 	}
 	return out, nil
+}
+
+// Sources are untrusted bytes copied to the ephemeral runner, never read from a
+// client-controlled host path or published back to the server by the broker.
+func validSourceSelection(top, sources []File) bool {
+	if len(sources) > 48 {
+		return false
+	}
+	total, extra := 0, 0
+	roots := map[string]bool{}
+	used := map[string]bool{}
+	for _, f := range top {
+		total += len(f.Data)
+		roots[f.Name] = true
+	}
+	for _, f := range sources {
+		if len(f.Name) > 360 || len(f.Data) > 256<<10 || !utf8.Valid(f.Data) || bytes.IndexByte(f.Data, 0) >= 0 {
+			return false
+		}
+		parts := strings.Split(f.Name, "/")
+		if len(parts) < 2 || len(parts) > 8 || roots[parts[0]] || used[f.Name] {
+			return false
+		}
+		for _, p := range parts {
+			if len(p) > 96 || !allowedName(p) || strings.HasSuffix(p, ".") {
+				return false
+			}
+		}
+		used[f.Name] = true
+		extra += len(f.Data)
+	}
+	for n := range used {
+		parts := strings.Split(n, "/")
+		for i := 1; i < len(parts); i++ {
+			if used[strings.Join(parts[:i], "/")] {
+				return false
+			}
+		}
+	}
+	return extra <= 4<<20 && total+extra <= maxTotal
 }
 func publish(root *os.Root, prior, result []File) error {
 	if len(result) > maxFiles {
@@ -229,7 +273,7 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 200<<10))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 6<<20))
 	dec.DisallowUnknownFields()
 	var q Request
 	if dec.Decode(&q) != nil || dec.Decode(&struct{}{}) != io.EOF || !idPattern.MatchString(q.User) || !idPattern.MatchString(q.Chat) || (q.Tool != "python_exec" && q.Tool != "bash_exec") || len(q.Source) == 0 || len(q.Source) > maxSource || strings.ContainsRune(q.Source, 0) {
@@ -270,13 +314,23 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Workspace unavailable or exceeds the sandbox budget", 422)
 		return
 	}
+	if !validSourceSelection(in, q.Sources) {
+		http.Error(w, "Invalid sandbox source selection", 422)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
-	res, err := b.run.Run(ctx, Input{q.Tool, q.Source, in})
+	res, err := b.run.Run(ctx, Input{q.Tool, q.Source, in, q.Sources})
 	if err != nil || ctx.Err() != nil {
 		http.Error(w, "Sandbox execution failed or expired", 502)
 		return
 	}
+	if len(q.Sources) > 0 && res.SourcesLoaded != len(q.Sources) {
+		// Older worker images silently discard the new input field.
+		http.Error(w, "Pinned sandbox image did not load selected repository sources", http.StatusConflict)
+		return
+	}
+	res.SourcesLoaded = 0
 	if len(res.Stdout) > maxOutput {
 		res.Stdout = res.Stdout[:maxOutput]
 		res.Truncated = true

@@ -201,13 +201,6 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		}
 	}()
 	options := agentOptions{}
-	if initial.kind == pulseKind {
-		model := in.Model
-		if model == "" {
-			model = initial.model
-		}
-		options.session = a.pulseSession(u.ID, c, initial.id, initial.revision, model, "direct")
-	}
 	if in.PulseID != "" {
 		p, e := a.ownedPulse(ctx, u, in.PulseID)
 		if e != nil || initial.kind == pulseKind {
@@ -272,6 +265,27 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	defer tx.Rollback(context.Background())
+	generation, busy, err := chatRunGuard(ctx, tx, u.ID, c)
+	if err != nil {
+		fail(w, 500, "Не удалось получить состояние чата")
+		return
+	}
+	if busy {
+		fail(w, 409, "В чате ещё выполняется задача")
+		return
+	}
+	if initial.kind == pulseKind {
+		options.session = a.pulseSession(u.ID, c, initial.id, initial.revision, selectedModel, "direct", generation)
+	}
+	if options.team != nil {
+		options.team.generation = generation
+	}
+	if !durable {
+		if _, err = tx.Exec(ctx, `INSERT INTO chat_stream_leases(chat_id,request_id,expires_at) VALUES($1,$2,clock_timestamp()+$3 * interval '1 second') ON CONFLICT(chat_id) DO UPDATE SET request_id=EXCLUDED.request_id,expires_at=EXCLUDED.expires_at`, c, run.ID, int32(timeout.Seconds())); err != nil {
+			fail(w, 500, "Не удалось начать поток")
+			return
+		}
+	}
 	if durable {
 		if e = a.reserveRun(ctx, tx, u.ID, run); e != nil {
 			if errors.Is(e, errRunLimit) {
@@ -287,13 +301,27 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 500, "Could not save message")
 		return
 	}
+	if !durable {
+		defer a.releaseChatStream(c, run.ID)
+	}
 	history = append(history, completionMessage{Role: "user", Content: in.Content, seq: options.seq})
 	finish := func(s streamEvent) (string, error) {
 		if e := s.send("status", map[string]string{"name": "provider", "state": "running"}); e != nil {
 			return "", e
 		}
 		artifacts := []fileEntry{}
-		answer, e := a.runAgent(ctx, s, authorize, u, c, history, options, &artifacts)
+		runCtx := ctx
+		audit := newMediaAudit(s, options.media)
+		if audit != nil {
+			runCtx = context.WithValue(ctx, mediaAuditKey{}, audit)
+		}
+		answer, e := a.runAgent(runCtx, s, authorize, u, c, history, options, &artifacts)
+		if audit != nil && audit.dispatched && !audit.assembled {
+			jerr := audit.note("Нет подтверждения от Relay; доставка изображения не проверена", audit.count, audit.bytes)
+			if e == nil {
+				e = jerr
+			}
+		}
 		if e != nil {
 			return "", e
 		}
@@ -595,6 +623,13 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 		r.Header.Set("X-Session-Id", session)
 		client.Timeout = pulseTimeout
 	}
+	var audit *mediaAudit
+	if kind == pulseKind && opts != nil && !opts.receiptOnly {
+		audit = pulseMediaAudit(ctx)
+		if e := audit.dispatchedNote(); e != nil {
+			return m, e
+		}
+	}
 	p, e := client.Do(r)
 	if e != nil {
 		if errors.Is(e, errNonPublic) {
@@ -619,7 +654,7 @@ func (a *App) complete(ctx context.Context, endpoint, key, model, kind string, m
 	if kind == anthropicKind {
 		m, e = readAnthropic(p.Body, filter.write)
 	} else {
-		m, e = readCompletion(p.Body, filter.write)
+		m, e = readCompletionWithMedia(p.Body, filter.write, audit)
 	}
 	if e != nil {
 		return m, e
@@ -686,6 +721,9 @@ func (f *secretFilter) flush() error {
 }
 
 func readCompletion(body io.Reader, delta func(string) error) (completionMessage, error) {
+	return readCompletionWithMedia(body, delta, nil)
+}
+func readCompletionWithMedia(body io.Reader, delta func(string) error, audit *mediaAudit) (completionMessage, error) {
 	m := completionMessage{Role: "assistant"}
 	scan := bufio.NewScanner(io.LimitReader(body, 4<<20))
 	scan.Buffer(make([]byte, 8192), 256<<10)
@@ -708,6 +746,7 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 			break
 		}
 		var ev struct {
+			Media   json.RawMessage `json:"goloom_media"`
 			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Finish string `json:"finish_reason"`
@@ -739,6 +778,14 @@ func readCompletion(body io.Reader, delta func(string) error) (completionMessage
 				}
 			}
 			return m, errors.New("Provider returned an invalid completion event")
+		}
+		if audit != nil && len(ev.Media) > 0 && len(ev.Media) <= 256 {
+			var ack relayMediaAck
+			if json.Unmarshal(ev.Media, &ack) == nil {
+				if e := audit.accept(ack); e != nil {
+					return m, e
+				}
+			}
 		}
 		if len(ev.Choices) == 0 {
 			continue
