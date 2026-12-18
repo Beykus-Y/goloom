@@ -33,8 +33,7 @@ func providerShareable(kind, endpoint, credential string) bool {
 	if e != nil {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	return host != "coding.dashscope.aliyuncs.com" && host != "coding-intl.dashscope.aliyuncs.com"
+	return !knownTokenPlanHost(u.Hostname())
 }
 
 func (a *App) grants(w http.ResponseWriter, r *http.Request, u user) {

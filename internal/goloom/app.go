@@ -30,10 +30,12 @@ type Config struct {
 	sandboxSocket, sandboxToken string
 	gitRepos                    map[string]bool
 	ownerEmail, alibabaURL      string
+	allowAnyProviderURL         bool
 }
 
 func LoadConfig() (Config, error) {
 	c := Config{Origin: os.Getenv("PUBLIC_ORIGIN"), insecure: os.Getenv("INSECURE_LOCAL_COOKIE") == "true", registration: os.Getenv("ALLOW_REGISTRATION") == "true", work: "workspaces", web: "web/dist", skills: "skills", customHosts: hosts(os.Getenv("CUSTOM_PROVIDER_HOSTS")), webHosts: hosts(os.Getenv("WEB_FETCH_HOSTS"))}
+	c.allowAnyProviderURL = os.Getenv("GOLOOM_ALLOW_ANY_PROVIDER_URL") == "true"
 	c.ownerEmail = strings.ToLower(strings.TrimSpace(os.Getenv("GOLOOM_OWNER_EMAIL")))
 	if c.ownerEmail != "" {
 		if addr, e := mail.ParseAddress(c.ownerEmail); e != nil || addr.Address != c.ownerEmail || len(c.ownerEmail) > 254 {
@@ -43,7 +45,7 @@ func LoadConfig() (Config, error) {
 	c.alibabaURL = strings.TrimSpace(os.Getenv("ALIBABA_TOKEN_PLAN_BASE_URL"))
 	if c.alibabaURL != "" {
 		if _, e := (&App{cfg: c}).endpoint("alibaba", ""); e != nil {
-			return c, errors.New("Invalid ALIBABA_TOKEN_PLAN_BASE_URL")
+			return c, fmt.Errorf("ALIBABA_TOKEN_PLAN_BASE_URL: %w", e)
 		}
 	}
 	c.gitRepos = gitRepos(os.Getenv("GOLOOM_GITHUB_REPOS"))
@@ -92,6 +94,7 @@ type App struct {
 	authSlots, streamSlots chan struct{}
 	workspaceLocks         [256]sync.Mutex
 	chatRuns               sync.Map
+	sandboxApprovals       sync.Map
 	limiter                authLimiter
 }
 
@@ -149,6 +152,7 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS chats_owner ON chats (user_id,created_at)`,
 		`CREATE TABLE IF NOT EXISTS messages (seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, id text UNIQUE NOT NULL, chat_id text NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role text NOT NULL CHECK (role IN ('user','assistant')), content text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
 		`CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id,seq)`,
+		`ALTER TABLE messages ADD COLUMN IF NOT EXISTS assistant_files jsonb NOT NULL DEFAULT '[]'`,
 		`CREATE TABLE IF NOT EXISTS providers (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, name text NOT NULL, kind text NOT NULL, base_url text NOT NULL, model text NOT NULL, secret bytea NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
@@ -188,6 +192,7 @@ func (a *App) Handler() http.Handler {
 	m.Handle("GET /api/chats/{chat}/git/diff", a.auth(a.gitDiff))
 	m.Handle("POST /api/chats/{chat}/git/push", a.auth(a.gitPush))
 	m.Handle("POST /api/chats/{chat}/sandbox", a.auth(a.sandboxRun))
+	m.Handle("POST /api/chats/{chat}/sandbox-approval/{id}", a.auth(a.sandboxApprove))
 	m.Handle("POST /api/chats/{chat}/web-fetch", a.auth(a.fetchPage))
 	m.Handle("GET /api/me", a.auth(func(w http.ResponseWriter, r *http.Request, u user) { reply(w, 200, u) }))
 	m.Handle("GET /api/chats", a.auth(a.chats))
@@ -208,7 +213,7 @@ func (a *App) Handler() http.Handler {
 	m.Handle("POST /api/chats/{chat}/files", a.auth(a.upload))
 	m.Handle("GET /api/chats/{chat}/files/{name}", a.auth(a.download))
 	m.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "Not found") })
-	m.Handle("GET /", http.FileServer(http.Dir(a.cfg.web)))
+	m.Handle("GET /", spaHandler(a.cfg.web))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")

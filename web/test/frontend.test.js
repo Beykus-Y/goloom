@@ -83,3 +83,12 @@ test('provider failures have actionable Russian guidance and hide arbitrary upst
   assert.match(providerError({error:'unexpected raw provider credential fixture'}),/Проверьте провайдера/);
   assert.match(errorText(new ApiError(403,'Invalid, expired, or used invitation')),/Код приглашения/);
 });
+
+test('structured provider validation survives the API client without exposing raw data', async t=>{
+  t.mock.method(globalThis,'fetch',async()=>Response.json({error:'internal context',code:'provider_host_not_allowed'},{status:400}));
+  await assert.rejects(api('/providers',{method:'POST',body:{}}),error=>{
+    assert.equal(error.code,'provider_host_not_allowed');
+    assert.match(errorText(error),/неразрешённом домене/);
+    return true;
+  });
+});

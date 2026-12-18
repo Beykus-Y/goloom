@@ -80,9 +80,9 @@ def main():
             raise ValueError("Input file limit")
         with (WORK / name).open("xb") as handle:
             handle.write(data)
-    with tempfile.TemporaryFile(dir="/tmp") as out:
+    with tempfile.TemporaryFile(dir="/tmp") as out, tempfile.TemporaryFile(dir="/tmp") as err:
         p = subprocess.Popen(program, cwd=WORK, stdin=subprocess.PIPE, stdout=out,
-                             stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=limits,
+                             stderr=err, start_new_session=True, preexec_fn=limits,
                              env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp",
                                   "LANG": "C.UTF-8", "MPLCONFIGDIR": "/tmp/matplotlib"})
         try:
@@ -99,8 +99,11 @@ def main():
             p.wait(timeout=3)
         out.seek(0)
         output = out.read(OUT_LIMIT + 1)
+        err.seek(0)
+        errors = err.read(OUT_LIMIT + 1)
     print(json.dumps({"stdout": output[:OUT_LIMIT].decode("utf-8", errors="replace"),
-                      "exit_code": code, "truncated": len(output) > OUT_LIMIT,
+                      "stderr": errors[:OUT_LIMIT].decode("utf-8", errors="replace"),
+                      "exit_code": code, "truncated": len(output) > OUT_LIMIT or len(errors) > OUT_LIMIT,
                       "files": collect() if code == 0 else []}, ensure_ascii=False,
                      separators=(",", ":")))
 

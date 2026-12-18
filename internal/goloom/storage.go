@@ -2,9 +2,11 @@ package goloom
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -18,10 +20,11 @@ type chat struct {
 	Title string `json:"title"`
 }
 type message struct {
-	ID        string    `json:"id"`
-	Role      string    `json:"role"`
-	Content   string    `json:"content"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string      `json:"id"`
+	Role      string      `json:"role"`
+	Content   string      `json:"content"`
+	CreatedAt time.Time   `json:"created_at"`
+	Files     []fileEntry `json:"files,omitempty"`
 }
 type settings struct {
 	Instructions string `json:"instructions"`
@@ -138,7 +141,7 @@ func (a *App) messages(w http.ResponseWriter, r *http.Request, u user) {
 	if !ok {
 		return
 	}
-	rows, e := a.db.Query(r.Context(), `SELECT id,role,content,created_at FROM (SELECT seq,id,role,content,created_at FROM messages WHERE chat_id=$1 ORDER BY seq DESC LIMIT 200) recent ORDER BY seq`, c)
+	rows, e := a.db.Query(r.Context(), `SELECT id,role,content,created_at,assistant_files FROM (SELECT seq,id,role,content,created_at,assistant_files FROM messages WHERE chat_id=$1 ORDER BY seq DESC LIMIT 200) recent ORDER BY seq`, c)
 	if e != nil {
 		fail(w, 500, "Could not load messages")
 		return
@@ -147,7 +150,8 @@ func (a *App) messages(w http.ResponseWriter, r *http.Request, u user) {
 	list := make([]message, 0)
 	for rows.Next() {
 		var msg message
-		if rows.Scan(&msg.ID, &msg.Role, &msg.Content, &msg.CreatedAt) != nil {
+		var files []byte
+		if rows.Scan(&msg.ID, &msg.Role, &msg.Content, &msg.CreatedAt, &files) != nil || json.Unmarshal(files, &msg.Files) != nil {
 			fail(w, 500, "Could not load messages")
 			return
 		}
@@ -294,31 +298,79 @@ var defaults = map[string]string{
 	"alibaba":    "https://coding-intl.dashscope.aliyuncs.com/v1",
 }
 
+type providerConfigError struct{ code, message string }
+
+func (e *providerConfigError) Error() string { return e.message }
+func failProvider(w http.ResponseWriter, err error) {
+	var p *providerConfigError
+	if errors.As(err, &p) {
+		reply(w, 400, map[string]string{"error": p.message, "code": p.code})
+		return
+	}
+	fail(w, 400, err.Error())
+}
+
+const anthropicKind = "anthropic_compatible"
+const anthropicOfficial = "https://api.anthropic.com/v1"
+
 func (a *App) endpoint(kind, raw string) (string, error) {
 	if kind == "alibaba" {
-		// Only an operator may change Alibaba's provider endpoint; user-facing
-		// base_url is ignored for this preset like the other built-in providers.
 		if a.cfg.alibabaURL == "" {
 			return defaults[kind], nil
 		}
-		return a.approvedEndpoint(a.cfg.alibabaURL, true)
+		return a.approvedEndpoint(a.cfg.alibabaURL, kind)
 	}
 	if fixed, ok := defaults[kind]; ok {
 		return fixed, nil
 	}
-	if kind != "custom" {
-		return "", errors.New("Unsupported provider kind")
+	switch kind {
+	case "custom":
+		return a.approvedEndpoint(raw, kind)
+	case anthropicKind:
+		if strings.TrimSpace(raw) == "" {
+			return anthropicOfficial, nil
+		}
+		normalized, e := a.approvedEndpoint(raw, kind)
+		if e != nil {
+			return "", e
+		}
+		// A Messages API base can be entered as the host, a proxy prefix,
+		// the versioned base URL, or the complete /v1/messages URL.
+		u, _ := url.Parse(normalized)
+		if strings.HasSuffix(u.Path, "/v1/messages") {
+			u.Path = strings.TrimSuffix(u.Path, "/messages")
+		}
+		if !strings.HasSuffix(u.Path, "/v1") {
+			u.Path += "/v1"
+		}
+		return u.String(), nil
+	default:
+		return "", &providerConfigError{"invalid_provider_kind", "Unsupported provider kind"}
 	}
-	return a.approvedEndpoint(raw, false)
 }
-func (a *App) approvedEndpoint(raw string, alibaba bool) (string, error) {
+func knownTokenPlanHost(host string) bool {
+	switch strings.TrimSuffix(strings.ToLower(host), ".") {
+	case "coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com", "token-plan.ap-southeast-1.maas.aliyuncs.com", "token-plan.cn-beijing.maas.aliyuncs.com":
+		return true
+	default:
+		return false
+	}
+}
+func (a *App) approvedEndpoint(raw string, kind string) (string, error) {
 	u, e := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
-	if e != nil || len(raw) > 512 || u.Scheme != "https" || u.Port() != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
-		return "", errors.New("Provider must use an administrator-approved HTTPS origin and a clean base path")
+	if e != nil || len(raw) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.Port() != "" || !strings.EqualFold(u.Host, u.Hostname()) || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") || strings.ContainsAny(u.Path, "\\\x00\r\n\t") {
+		return "", &providerConfigError{"invalid_provider_url", "Enter a valid HTTPS base URL without a port, credentials, query, or fragment"}
 	}
 	host := strings.ToLower(u.Hostname())
-	if !a.cfg.customHosts[host] && !(alibaba && (host == "coding.dashscope.aliyuncs.com" || host == "coding-intl.dashscope.aliyuncs.com")) {
-		return "", errors.New("Provider endpoint host is not approved")
+	if _, e := netip.ParseAddr(host); e == nil {
+		return "", &providerConfigError{"provider_host_not_allowed", "Provider must use a public DNS hostname, not an IP literal"}
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || !strings.Contains(host, ".") {
+		return "", &providerConfigError{"provider_host_not_allowed", "Provider must use a public DNS hostname"}
+	}
+	unrestricted := a.cfg.allowAnyProviderURL && (kind == "custom" || kind == anthropicKind)
+	if !unrestricted && !a.cfg.customHosts[host] && !(kind == "alibaba" && knownTokenPlanHost(host)) && !(kind == anthropicKind && host == "api.anthropic.com") {
+		return "", &providerConfigError{"provider_host_not_allowed", "Provider hostname is not on the server allowlist (CUSTOM_PROVIDER_HOSTS)"}
 	}
 	return u.String(), nil
 }
@@ -335,7 +387,7 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	endpoint, e := a.endpoint(v.Kind, v.URL)
 	if e != nil {
-		fail(w, 400, e.Error())
+		failProvider(w, e)
 		return
 	}
 	v.URL = endpoint
@@ -347,8 +399,12 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 	var blob []byte
 	if v.APIKey != nil {
 		key := strings.TrimSpace(*v.APIKey)
-		if len(key) < 1 || len(key) > 4096 || strings.ContainsAny(key, "\r\n\x00") {
-			fail(w, 400, "Invalid API key")
+		if key == "" {
+			failProvider(w, &providerConfigError{"provider_api_key_required", "API key is required"})
+			return
+		}
+		if len(key) > 4096 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+			failProvider(w, &providerConfigError{"invalid_provider_api_key", "API key contains unsupported characters or exceeds the size limit"})
 			return
 		}
 		blob, e = a.seal(u.ID, pid, v.URL, key)
@@ -360,7 +416,7 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 	ctx := r.Context()
 	if r.Method == "POST" {
 		if blob == nil {
-			fail(w, 400, "API key is required")
+			failProvider(w, &providerConfigError{"provider_api_key_required", "API key is required"})
 			return
 		}
 		tag, e := a.db.Exec(ctx, `INSERT INTO providers(id,user_id,name,kind,base_url,model,secret) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE (SELECT count(*) FROM providers WHERE user_id=$2)<30`, pid, u.ID, v.Name, v.Kind, v.URL, v.Model, blob)
@@ -383,9 +439,9 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 			return
 		}
 		defer tx.Rollback(ctx)
-		var before string
+		var before, beforeKind string
 		var previous []byte
-		if e = tx.QueryRow(ctx, `SELECT base_url,secret FROM providers WHERE id=$1 AND user_id=$2 FOR UPDATE`, pid, u.ID).Scan(&before, &previous); e != nil {
+		if e = tx.QueryRow(ctx, `SELECT base_url,kind,secret FROM providers WHERE id=$1 AND user_id=$2 FOR UPDATE`, pid, u.ID).Scan(&before, &beforeKind, &previous); e != nil {
 			if errors.Is(e, pgx.ErrNoRows) {
 				fail(w, 404, "Provider not found")
 			} else {
@@ -394,8 +450,8 @@ func (a *App) saveProvider(w http.ResponseWriter, r *http.Request, u user) {
 			return
 		}
 		if blob == nil {
-			if before != v.URL {
-				fail(w, 400, "Supply a new key when changing endpoint")
+			if before != v.URL || beforeKind != v.Kind {
+				failProvider(w, &providerConfigError{"provider_api_key_required", "Supply a key when changing provider kind or endpoint"})
 				return
 			}
 			blob = previous

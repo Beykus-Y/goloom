@@ -7,7 +7,7 @@ All browser traffic is same-origin. Mutations require the matching Origin and `X
 - GET /api/me: `{id,email,role}`; 401 if not authenticated.
 - GET /api/chats: array of `{id,title}`; POST sends `{title}`; DELETE /api/chats/{id} removes chat.
 - GET /api/chats/{id}/messages: array of `{id,role,content,created_at}`.
-- POST /api/chats/{id}/messages: `{content,provider_id,model}` → SSE `delta` with `{content}`, `status` with `{name,state}`, `done` with `{}`, or `error` with `{error}`.
+- POST /api/chats/{id}/messages: `{content,provider_id,model}` → SSE `delta` with `{content}`, `status` with `{name,state}`, `done` with `{}`, or `error` with `{error}`. When sandbox tools are enabled, `sandbox_approval` carries `{id,tool,source,expires_in_seconds}`. POST `/api/chats/{id}/sandbox-approval/{approval}` with `{approve:true|false}` answers once from the same chat and browser session. `sandbox_result` reports state, separate stdout/stderr, exit code and published files; `workspace_files` reports artifacts from other tools. Persisted assistant messages include file metadata, not execution logs.
 - GET /api/providers: array of `{id,name,kind,base_url,model,has_key}`; POST creates with `{name,kind,base_url,model,api_key}`. PUT/DELETE /api/providers/{id}; omit key on PUT to retain it. Keys are never returned.
 - GET /api/memory: array of `{id,content}`; POST with `{content}`; DELETE /api/memory/{id}.
 - GET and PUT /api/settings: `{instructions}`.

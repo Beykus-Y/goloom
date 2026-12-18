@@ -334,3 +334,91 @@ test('administrator cannot manage owner/admin accounts, grant models, or apply u
     assert.equal(all('.admin-pane button').some(b=>b.textContent==='Обновить сейчас'),false);
   } finally { if (typeof window.close==='function') window.close(); }
 });
+
+test('chat deep links and browser history, draft persistence on file paste, and delete', async()=>{
+  const requests=[];
+  const chat={id:'old',title:'Сохранённый чат'};
+  const draft={id:'new',title:'Новый чат'};
+  const {window,q}=browserFixture(async(path,opt)=>{
+    requests.push({path,method:opt.method,body:opt.body});
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json(users[0]);
+    if (path==='/api/providers') return json([]);
+    if (path==='/api/chats' && opt.method==='POST') return json(draft,201);
+    if (path==='/api/chats') return json([chat]);
+    if (path==='/api/chats/old/messages') return json([{role:'assistant',content:'**История**',
+      files:[{name:'report.md',size:1024}]}]);
+    if (path==='/api/chats/old/files') return json([]);
+    if (path==='/api/chats/new/files' && opt.method==='POST') return json({name:'cover.png',size:3},201);
+    if (path==='/api/chats/new/files') return json([{name:'cover.png',size:3}]);
+    if (path==='/api/chats/new' && opt.method==='DELETE') return new Response(null,{status:204});
+    throw new Error('Unexpected fixture request '+path);
+  },'https://workspace.example/chat/old');
+  try {
+    window.eval(await buildClient());
+    await waitFor(()=>q('.assistant strong')?.textContent==='История');
+    assert.equal(q('.message .file-card').download,'report.md');
+    q('.section-nav [data-section=settings]').click();
+    assert.equal(window.location.pathname,'/settings');
+    window.history.back();
+    await waitFor(()=>q('.workspace')?.dataset.section==='chat'&&window.location.pathname==='/chat/old');
+    await waitFor(()=>q('.assistant strong')?.textContent==='История');
+    q('#new').click();
+    assert.equal(window.location.pathname,'/');
+    assert.equal(requests.filter(x=>x.path==='/api/chats'&&x.method==='POST').length,0);
+    const paste=new window.Event('paste',{bubbles:true,cancelable:true});
+    Object.defineProperty(paste,'clipboardData',{value:{files:[new window.File(['abc'],'cover.png',{type:'image/png'})],getData:()=>''}});
+    q('#prompt').dispatchEvent(paste);
+    await waitFor(()=>q('#composer-files a')?.download==='cover.png');
+    assert.equal(window.location.pathname,'/chat/new');
+    assert.deepEqual(requests.filter(x=>x.path==='/api/chats/new/files'&&x.method==='POST').map(x=>x.body.get('file').name),['cover.png']);
+    q('[aria-label="Удалить чат: Новый чат"]').click();
+    await waitFor(()=>window.location.pathname==='/');
+    assert.equal(q('[aria-label="Удалить чат: Новый чат"]'),null);
+  } finally { if (typeof window.close==='function') window.close(); }
+});
+
+test('streamed sandbox code stays inert and requires one explicit chat-scoped decision', async()=>{
+  let modelStream;
+  const calls=[];
+  const {window,q}=browserFixture(async(path,opt)=>{
+    calls.push({path,method:opt.method});
+    if (path==='/api/version') return json(fakeVersion);
+    if (path==='/api/me') return json(users[2]);
+    if (path==='/api/providers') return json([{id:'fixture',kind:'deepseek',name:'Demo',model:'fixture/model'}]);
+    if (path==='/api/chats') return json([{id:'active',title:'Песочница'}]);
+    if (path==='/api/chats/active/files') return json([]);
+    if (path==='/api/chats/active/messages' && opt.method==='GET') return json([]);
+    if (path==='/api/chats/active/messages' && opt.method==='POST') {
+      return new Response(new ReadableStream({
+        start(controller) {
+          modelStream=controller;
+          controller.enqueue(encoder.encode('event: sandbox_approval\ndata: {"id":"approval","tool":"python_exec","source":"print(\\"<img>\\")","expires_in_seconds":1}\n\n'));
+        }
+      }),{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+    }
+    if (path==='/api/chats/active/sandbox-approval/approval') {
+      assert.deepEqual(JSON.parse(opt.body),{approve:true});
+      modelStream.enqueue(encoder.encode('event: sandbox_result\ndata: {"id":"approval","state":"completed","stdout":"<img>","exit_code":0,"files":[{"name":"result.txt","size":5}]}\n\nevent: done\ndata: {}\n\n'));
+      modelStream.close();
+      return new Response(null,{status:204});
+    }
+    throw new Error('Unexpected fixture request '+path);
+  },'https://workspace.example/chat/active');
+  try {
+    window.eval(await buildClient());
+    await waitFor(()=>q('#send')&&!q('#send').disabled);
+    const prompt=q('#prompt');
+    prompt.value='Проверь печать';
+    q('.composer').requestSubmit();
+    const card=await waitFor(()=>q('.approval-card'));
+    assert.equal(card.querySelector('pre').textContent,'print("<img>")');
+    assert.equal(card.querySelector('img'),null);
+    assert.equal(calls.filter(x=>x.path.includes('/sandbox-approval/')).length,0);
+    card.querySelector('button').click();
+    await waitFor(()=>q('.message .file-card')?.download==='result.txt');
+    assert.equal(calls.filter(x=>x.path.includes('/sandbox-approval/')).length,1);
+    assert.deepEqual(Array.from(q('.sandbox-result').querySelectorAll('pre'),pre=>pre.textContent),['print("<img>")','<img>']);
+    assert.equal(q('.sandbox-result img'),null);
+  } finally { if (typeof window.close==='function') window.close(); }
+});

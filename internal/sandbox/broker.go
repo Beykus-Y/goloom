@@ -46,11 +46,17 @@ type Input struct {
 	Source string `json:"source"`
 	Files  []File `json:"files"`
 }
+type FileInfo struct {
+	Name string `json:"name"`
+	Size int    `json:"size"`
+}
 type Result struct {
-	Stdout    string `json:"stdout"`
-	ExitCode  int    `json:"exit_code"`
-	Truncated bool   `json:"truncated"`
-	Files     []File `json:"files,omitempty"`
+	Stdout    string     `json:"stdout"`
+	Stderr    string     `json:"stderr"`
+	ExitCode  int        `json:"exit_code"`
+	Truncated bool       `json:"truncated"`
+	Files     []File     `json:"files,omitempty"`
+	Changed   []FileInfo `json:"changed_files,omitempty"`
 }
 type Runner interface {
 	Run(context.Context, Input) (Result, error)
@@ -275,9 +281,27 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res.Stdout = res.Stdout[:maxOutput]
 		res.Truncated = true
 	}
-	if res.ExitCode == 0 && publish(dir, in, res.Files) != nil {
-		http.Error(w, "Sandbox output rejected", 422)
-		return
+	// Only the broker reports published file paths, never the child.
+	res.Changed = nil
+	if len(res.Stderr) > maxOutput {
+		res.Stderr = res.Stderr[:maxOutput]
+		res.Truncated = true
+	}
+	if res.ExitCode == 0 {
+		if publish(dir, in, res.Files) != nil {
+			http.Error(w, "Sandbox output rejected", 422)
+			return
+		}
+		before := map[string][32]byte{}
+		for _, f := range in {
+			before[f.Name] = sha256.Sum256(f.Data)
+		}
+		for _, f := range res.Files {
+			old, exists := before[f.Name]
+			if !exists || old != sha256.Sum256(f.Data) {
+				res.Changed = append(res.Changed, FileInfo{f.Name, len(f.Data)})
+			}
+		}
 	}
 	res.Files = nil
 	w.Header().Set("Content-Type", "application/json")

@@ -199,3 +199,23 @@ dialog::backdrop {background:#0b0f13a8}
 .admin-registrations {overflow-wrap:anywhere;max-width:100%;font-size:13px}
 .admin-registrations summary {cursor:pointer}
 .admin-registrations ul {max-height:160px;overflow:auto;margin:4px 0;padding-left:22px}
+.chat-row {display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:3px;align-items:center}
+.chat-delete {width:32px;height:32px}
+.composer-bar {grid-template-columns:38px minmax(0,max-content) minmax(0,190px) 1fr 40px}
+.send {grid-column:5}
+.composer-files,.message-files {display:flex;flex-wrap:wrap;gap:6px;padding:4px 2px}
+.message-files {margin-top:7px}
+.drop-hint {margin:3px;border:1px dashed var(--accent);border-radius:8px;padding:10px 6px;text-align:center;color:var(--accent)}
+@media(max-width:700px) {
+  .composer-bar {grid-template-columns:36px minmax(0,1fr) minmax(0,1fr) 40px}
+  .send {grid-column:4}
+}
+#file-strip:not([hidden]) {display:none}
+.file-card {display:inline-flex;align-items:center;gap:7px;min-width:0;max-width:100%;padding:8px 10px;color:var(--text);background:var(--panel);border:1px solid var(--stroke);border-radius:8px;text-decoration:none}
+.file-card:hover {border-color:var(--faint)}
+.file-card svg,.file-card small {flex:none}
+.file-card span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.approval-card {padding:9px 12px;border:1px solid var(--accent);border-radius:10px;background:var(--panel);margin:8px 0}
+.approval-card .sandbox-output {max-height:115px;margin:6px 0}
+.sandbox-result {padding:5px 8px;border:1px solid var(--stroke);border-radius:7px;margin-top:8px}
+.sandbox-result summary {cursor:pointer;color:var(--muted)}

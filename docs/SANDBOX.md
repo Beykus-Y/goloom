@@ -1,6 +1,6 @@
 # Optional offline execution on a VPS
 
-The web service starts without an execution broker. Scripts are not advertised to the model as callable tools. An authenticated user must explicitly run the reviewed script from that chat's Files tab. Do not mount a Docker socket into `goloom` or expose it over TCP. An app compromise must not have direct access to Docker.
+The web service starts without an execution broker. When the broker is enabled, the model may propose Python or Bash in chat. The authenticated user must review and approve that exact source for that chat and session within 30 seconds; rejection or expiry does not execute it. There is no auto-approve setting. Users can also submit a script manually from the Files panel. Each approved run streams its result and reports files written back to that chat. Only use this for trusted, benign workspace tasks, and inspect what any script reads or changes before approval. Do not mount a Docker socket into `goloom` or expose it over TCP. An app compromise must not have direct access to Docker.
 
 ## Enable on a dedicated Linux deployment
 

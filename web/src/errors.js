@@ -82,8 +82,22 @@ export function providerError(payload) {
   if (status >= 500) return 'У провайдера временный сбой. Повторите запрос позже или выберите другую модель.';
   return (Object.hasOwn(PROVIDER_TEXT,raw)?PROVIDER_TEXT[raw]:undefined) ?? (Object.hasOwn(TEXT,raw)?TEXT[raw]:undefined) ?? 'Не удалось получить ответ от модели. Проверьте провайдера и попробуйте снова.';
 }
+const CODES = {
+  invalid_provider_url:'Укажите HTTPS-адрес API без отдельного порта, логина, пароля и параметров.',
+  provider_host_not_allowed:'Провайдер расположен на неразрешённом домене. Обратитесь к администратору GoLoom или выберите другой адрес.',
+  invalid_provider_api_key:'API-ключ содержит недопустимые символы или превышает ограничение длины.',
+  invalid_provider_kind:'Выберите поддерживаемый тип провайдера.',
+  provider_api_key_required:'Введите API-ключ для выбранного провайдера.',
+};
 export function errorText(error,fallback='Не удалось выполнить действие. Попробуйте ещё раз.') {
+  if (Object.hasOwn(CODES,error?.code)) return CODES[error.code];
   const raw = typeof error?.message === 'string' ? error.message : '';
+  if (error?.code==='provider_host_not_allowed') {
+    if (raw.includes('CUSTOM_PROVIDER_HOSTS')) return 'Домен не разрешён. Добавьте его в CUSTOM_PROVIDER_HOSTS или попросите администратора разрешить публичные HTTPS-адреса.';
+    if (raw.includes('public DNS hostname')) return 'Укажите публичное DNS-имя: IP-адреса и локальные имена недоступны.';
+  }
+  if (error?.code==='provider_api_key_required' && raw.includes('changing provider')) return 'При смене типа провайдера или адреса введите API-ключ заново.';
+
   if (Object.hasOwn(TEXT,raw)) return TEXT[raw];
   if (error?.status) return HTTP[error.status] ?? fallback;
   if (error?.name === 'TypeError') return 'Не удалось связаться с GoLoom. Проверьте подключение и попробуйте снова.';

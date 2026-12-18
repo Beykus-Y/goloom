@@ -7,7 +7,7 @@ import './style.css';
 
 const md = markdownRenderer(window);
 const app = document.querySelector('#app');
-const state = { version:null, user:null, chats:[], providers:[], active:null, busy:null, epoch:0, view:0, loaded:true, drafts:new Map(), models:new Map() };
+const state = { version:null, user:null, chats:[], providers:[], active:null, busy:null, uploading:null, approvals:new Map(), epoch:0, view:0, loaded:true, drafts:new Map(), models:new Map() };
 const chatPath = id => '/chats/' + encodeURIComponent(id);
 const defer = fn => Promise.resolve().then(fn);
 const icon = (name, width=20) => {
@@ -19,6 +19,7 @@ const icon = (name, width=20) => {
     stop:'<rect x="7" y="7" width="10" height="10" rx="1"/>',
     menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',
     settings:'<circle cx="12" cy="12" r="3"/><path d="m10 3-.8 2.6-2 1.2-2.7-.5L3 9l2 1.9v2.2L3 15l1.5 2.7 2.7-.5 2 1.2.8 2.6h4l.8-2.6 2-1.2 2.7.5L21 15l-2-1.9v-2.2L21 9l-1.5-2.7-2.7.5-2-1.2L14 3Z"/>',
+    trash:'<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
     close:'<path d="m6 6 12 12M6 18 18 6"/>',
     download:'<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
     logo:'<path d="m4 8 8-4 8 4-8 4zM4 12l8 4 8-4M4 16l8 4 8-4"/>',
@@ -113,9 +114,14 @@ function shell() {
       <section class="composer-area">
         <p id="error" class="feedback" aria-live="polite"></p>
         <div class="tool-status" id="status" role="status"></div>
+        <div id="approval-overlay"></div>
         <form class="composer">
+          <div class="drop-hint" hidden>Отпустите файл, чтобы прикрепить к чату</div>
+          <div id="composer-files" class="composer-files" aria-label="Прикреплённые файлы" hidden></div>
+          <input type="file" id="attachment-input" multiple hidden>
           <label class="sr-only" for="prompt">Сообщение</label><textarea id="prompt" name="message" rows="2" placeholder="Чем помочь?" required></textarea>
           <div class="composer-bar">
+            <button type="button" class="icon-button" id="attach" title="Прикрепить файл" aria-label="Прикрепить файл">${icon('attach',18)}</button>
             <label class="sr-only" for="provider">Провайдер</label><select id="provider" class="provider" aria-label="Провайдер"></select>
             <label class="sr-only" for="model">Идентификатор модели</label><input id="model" class="model" name="model" placeholder="Модель по умолчанию" autocomplete="off" maxlength="200">
             <button type="submit" class="send" id="send" aria-label="Отправить сообщение" title="Отправить сообщение">${icon('up')}</button>
@@ -139,13 +145,45 @@ function shell() {
   q('#new').onclick = createChat;
   q('#settings').onclick = settings;
   for (const nav of app.querySelectorAll('.section-nav [data-section]')) {
-    nav.onclick = () => nav.dataset.section === 'settings' ? settings() : nav.dataset.section === 'admin' ? adminPage() : setSection('chat');
+    nav.onclick = () => nav.dataset.section === 'settings' ? settings() : nav.dataset.section === 'admin' ? adminPage() : navigateChat();
   }
   updateVersion();
   q('#files').onclick = files;
   q('#dialog-close').onclick = () => q('#dialog').close();
   q('#dialog').onclose = () => q('#dialog-body').replaceChildren();
-  q('.composer').onsubmit = send;
+  const composer = q('.composer'), attachInput = q('#attachment-input');
+  composer.onsubmit = send;
+  q('#attach').onclick = () => attachInput.click();
+  attachInput.onchange = () => {
+    const selected = Array.from(attachInput.files ?? []);
+    attachInput.value = '';
+    if (selected.length) attachFiles(selected);
+  };
+  composer.onpaste = event => {
+    const attachments = Array.from(event.clipboardData?.files ?? []);
+    if (attachments.length) {
+      if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+      attachFiles(attachments,{rename:true});
+    }
+  };
+  const drag = event => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  const workspace = q('.workspace');
+  workspace.ondragover = event => {
+    if (!drag(event) || workspace.dataset.section !== 'chat') return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = state.uploading || state.busy ? 'none' : 'copy';
+    q('.drop-hint').hidden = false;
+  };
+  workspace.ondragleave = event => {
+    if (!workspace.contains(event.relatedTarget)) q('.drop-hint').hidden = true;
+  };
+  workspace.ondrop = event => {
+    if (!drag(event) || workspace.dataset.section !== 'chat') return;
+    event.preventDefault();
+    q('.drop-hint').hidden = true;
+    const attachments = Array.from(event.dataTransfer?.files ?? []);
+    if (attachments.length) attachFiles(attachments);
+  };
   q('#stop').onclick = () => state.busy?.controller.abort();
   q('#prompt').onkeydown = e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
@@ -168,6 +206,26 @@ function versionLabel(version) {
 function updateVersion() {
   for (const node of app.querySelectorAll('.version-label')) node.textContent = versionLabel(state.version);
 }
+function syncURL(path,mode='push') {
+  if (mode && location.pathname !== path) history[mode+'State'](null,'',path);
+}
+function chatURL(id) { return id==null ? '/' : '/chat/'+encodeURIComponent(id); }
+function navigateChat() {
+  setSection('chat');
+  syncURL(chatURL(state.active));
+}
+async function route() {
+  if (!state.user || !q('.workspace')) return;
+  const path = location.pathname;
+  if (path === '/settings') {settings({mode:null}); return;}
+  if (path === '/admin' && isAdmin()) {adminPage({mode:null}); return;}
+  const entry = path.match(/^\/chat\/([^/]+)$/);
+  if (entry) {
+    try { await openChat(decodeURIComponent(entry[1]),{mode:null}); return; } catch { /* malformed URL */ }
+  }
+  createChat({mode:path==='/' ? null : 'replace',focus:false,clear:false});
+}
+window.addEventListener('popstate',()=>{route();});
 function setSection(section) {
   if (section === 'admin' && !isAdmin()) section = 'chat';
   const page = q('#section-page');
@@ -184,8 +242,9 @@ function setSection(section) {
   drawer(false);
   return page;
 }
-function adminPage() {
+function adminPage({mode='push'}={}) {
   if (!isAdmin()) return;
+  syncURL('/admin',mode);
   const page = setSection('admin');
   mountAdmin(page,{role:state.user.role, userId:state.user.id});
 }
@@ -205,11 +264,13 @@ function modal(title) {
 
 async function start(user) {
   state.user = user;
-  state.chats = []; state.providers = []; state.active = null; state.loaded = true;
+  state.chats = []; state.providers = []; state.active = null; state.loaded = true; state.view=0;
+  state.uploading=null; state.approvals.clear();
   state.drafts.clear(); state.models.clear();
   const epoch = ++state.epoch;
   shell();
   renderChats(); renderProviders(); resetFeed();
+  const initialPath=location.pathname;
   const [chats, providers] = await Promise.allSettled([api('/chats'),api('/providers')]);
   if (epoch !== state.epoch) return;
   if ([chats,providers].some(r => r.status === 'rejected' && r.reason?.status === 401)) {
@@ -220,6 +281,7 @@ async function start(user) {
   if (providers.status === 'fulfilled') state.providers = providers.value ?? [];
   renderChats(); renderProviders();
   const problem = [chats,providers].find(r=>r.status === 'rejected');
+  if (location.pathname===initialPath && state.view===0) await route();
   if (problem) showError(errors(problem.reason));
 }
 
@@ -233,7 +295,11 @@ function renderChats() {
     glyph.innerHTML = icon('chat',16);
     b.prepend(glyph);
     if (chat.id === state.active) b.setAttribute('aria-current','page');
-    container.append(b);
+    const row=element('div','chat-row');
+    const remove=button('',()=>removeChat(chat,remove),'icon-button chat-delete');
+    remove.setAttribute('aria-label','Удалить чат: '+(chat.title || 'Без названия'));
+    remove.title='Удалить чат'; remove.innerHTML=icon('trash',15);
+    row.append(b,remove); container.append(row);
   }
   if (!state.chats.length) container.append(element('p','rail-empty','Чатов пока нет.'));
 }
@@ -267,6 +333,8 @@ function resetFeed() {
   q('#files').disabled = !chat;
   q('#file-strip').replaceChildren();
   q('#file-strip').hidden = true;
+  q('#composer-files').replaceChildren(); q('#composer-files').hidden = true;
+  renderApprovals();
   q('#prompt').value = state.drafts.get(state.active ?? '') ?? '';
   if (!chat) {
     const landing = element('div','landing');
@@ -279,7 +347,7 @@ function emptyChat() {
   const feed = q('#feed');
   if (feed.childElementCount) return;
   const start = element('div','landing');
-  start.append(element('span','landing-mark'),element('h1',null,'Начните переписку'),element('p',null,'Напишите сообщение или прикрепите файлы в разделе «Файлы».'));
+  start.append(element('span','landing-mark'),element('h1',null,'Начните переписку'),element('p',null,'Напишите сообщение или прикрепите файл скрепкой.'));
   start.firstChild.innerHTML = icon('chat',24);
   feed.append(start);
 }
@@ -287,7 +355,7 @@ function scrollFeed(force=false) {
   const feed = q('#feed');
   if (force || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120) feed.scrollTop = feed.scrollHeight;
 }
-function message(role, content, parent=q('#feed')) {
+function message(role, content, parent=q('#feed'), files=[], id=state.active) {
   q('.landing',parent)?.remove();
   const row = element('article', 'message ' + (role === 'assistant' ? 'assistant' : role === 'user' ? 'user' : 'tool'));
   const title = role === 'assistant' ? 'Ассистент' : role === 'user' ? 'Вы' : 'Инструмент';
@@ -296,13 +364,14 @@ function message(role, content, parent=q('#feed')) {
   if (role === 'assistant') body.innerHTML = md(content);
   else body.textContent = content;
   row.append(body);
+  showMessageFiles(row,id,files);
   parent.append(row);
   return body;
 }
-async function openChat(id, {navigate=true}={}) {
+async function openChat(id, {navigate=true,mode='push'}={}) {
   const epoch = state.epoch;
   const view = ++state.view;
-  if (navigate) setSection('chat');
+  if (navigate) {setSection('chat'); syncURL(chatURL(id),mode);}
   state.active = id;
   state.loaded = false;
   drawer(false);
@@ -317,55 +386,218 @@ async function openChat(id, {navigate=true}={}) {
     const messages = await api(chatPath(id) + '/messages');
     if (epoch !== state.epoch || view !== state.view) return;
     loading.remove();
-    for (const entry of messages ?? []) message(entry.role,entry.content,feed);
+    for (const entry of messages ?? []) message(entry.role,entry.content,feed,entry.files,id);
     emptyChat(); scrollFeed(true);
   } catch (e) {
     if (epoch !== state.epoch || view !== state.view) return;
-    loading.remove(); showError(errors(e)); emptyChat();
+    if (e.status===404 && navigate) {
+      state.chats=state.chats.filter(chat=>chat.id!==id);
+      createChat({mode:'replace',focus:false,clear:false});
+      showError('Этот чат не найден или уже удалён.');
+    } else {loading.remove(); showError(errors(e)); emptyChat();}
   } finally {
     if (epoch === state.epoch && view === state.view) {state.loaded = true; syncSend();}
   }
 }
-async function createChat() {
-  if (state.busy) return;
-  const epoch = state.epoch;
-  await lock(q('#new'), async () => {
+function createChat({mode='push',focus=true,clear=true}={}) {
+  if (!state.user) return;
+  if (state.uploading && focus) return;
+  if (clear) state.drafts.delete('');
+  ++state.view; state.active=null; state.loaded=true;
+  setSection('chat'); syncURL('/',mode);
+  feedback(q('#status')); showError('');
+  resetFeed(); renderChats(); syncSend();
+  if (focus) q('#prompt').focus();
+}
+async function persistChat(title,{epoch,view,signal}={}) {
+  const chat=await api('/chats',{method:'POST',signal,body:{title}});
+  if (epoch!==state.epoch) return null;
+  state.chats.unshift(chat);
+  if (view===state.view && state.active==null) {
+    state.active=chat.id; ++state.view;
+    if (state.drafts.has('')) state.drafts.set(chat.id,state.drafts.get(''));
+    state.drafts.delete('');
+    resetFeed(); refreshFileStrip(chat.id);
+    if (q('.workspace').dataset.section==='chat') syncURL(chatURL(chat.id),'replace');
+  }
+  renderChats();
+  return chat.id;
+}
+async function removeChat(chat,button) {
+  if (!confirm('Удалить чат «'+(chat.title || 'Без названия')+'», переписку и файлы?')) return;
+  const epoch=state.epoch;
+  await lock(button,async()=>{
     try {
-      const chat = await api('/chats',{method:'POST',body:{title:'Новый чат'}});
-      if (epoch !== state.epoch) return;
-      state.chats.unshift(chat);
-      await openChat(chat.id);
-      q('#prompt').focus();
-    } catch (e) { if (epoch === state.epoch) showError(errors(e)); }
+      await api(chatPath(chat.id),{method:'DELETE'});
+      if (epoch!==state.epoch) return;
+      state.chats=state.chats.filter(x=>x.id!==chat.id);
+      state.drafts.delete(chat.id);
+      if (state.active===chat.id) createChat({mode:'replace',focus:false,clear:false});
+      else renderChats();
+    } catch (e) {if (epoch===state.epoch) showError(errors(e));}
   });
+}
+async function attachFiles(files,{rename=false}={}) {
+  if (!state.user || !state.loaded || state.busy || state.uploading) {
+    showError('Дождитесь завершения текущего действия.');
+    return;
+  }
+  const picked=Array.from(files).slice(0,12);
+  const allowed=picked.filter(f=>f.size<=20*1024*1024);
+  if (!allowed.length) {showError('Файл превышает лимит 20 МБ.');return;}
+  const epoch=state.epoch, view=state.view;
+  const job={}; state.uploading=job; syncSend(); showError('');
+  let id=state.active;
+  const problems=[];
+  if (files.length>picked.length) problems.push('За один раз можно прикрепить до 12 файлов.');
+  if (picked.length>allowed.length) problems.push('Файлы больше 20 МБ пропущены.');
+  try {
+    if (id==null) id=await persistChat(Array.from('Файл: '+allowed[0].name).slice(0,40).join(''),{epoch,view});
+    if (id==null || epoch!==state.epoch) return;
+    for (const [i,file] of allowed.entries()) {
+      if (epoch!==state.epoch) return;
+      if (state.active===id) feedback(q('#status'),'Загружаем файлы: '+(i+1)+' из '+allowed.length+'…');
+      const body=new FormData();
+      let name=file.name || 'вложение';
+      if (rename && /^image\.[a-z0-9]+$/i.test(name)) name='скриншот-'+Date.now()+'-'+i+name.slice(name.lastIndexOf('.'));
+      body.append('file',file,name);
+      try { await api(chatPath(id)+'/files',{method:'POST',body}); }
+      catch(e) {problems.push(name+': '+errors(e));}
+    }
+    await refreshFileStrip(id);
+  } catch (e) {problems.push(errors(e));}
+  finally {
+    if (state.uploading===job) state.uploading=null;
+    if (epoch===state.epoch) {
+      syncSend();
+      if (state.active===id) {
+        feedback(q('#status'));
+        if (problems.length) showError(problems.join(' '));
+      }
+    }
+  }
 }
 function syncSend() {
   const busy = Boolean(state.busy);
   const stopping = state.busy?.phase === 'stream';
   q('#send').hidden = Boolean(stopping);
-  q('#send').disabled = busy || !state.loaded || !q('#provider').value;
+  q('#send').disabled = busy || Boolean(state.uploading) || !state.loaded || !q('#provider').value;
   q('#stop').hidden = !stopping;
-  q('#new').disabled = busy;
+  q('#new').disabled = Boolean(state.uploading);
+  q('#attach').disabled = busy || Boolean(state.uploading) || !state.loaded;
 }
 
+function showMessageFiles(row,id,files) {
+  if (!id || !Array.isArray(files)) return;
+  const usable=files.filter(file=>typeof file?.name==='string' && file.name.length && file.name!=='..' && file.name!=='.' && !/[\\/]/.test(file.name)).slice(0,30);
+  if (!usable.length) return;
+  let cards=q('.message-files',row);
+  if (!cards) {
+    cards=element('div','message-files');
+    cards.setAttribute('aria-label','Созданные файлы');
+    row.append(cards);
+  }
+  for (const file of usable) {
+    if (Array.from(cards.children).some(link=>link.download===file.name)) continue;
+    const link=downloadLink(id,file,'file-card');
+    link.append(element('small','muted',size(file.size)));
+    cards.append(link);
+  }
+}
+function renderApprovals() {
+  const box=q('#approval-overlay');
+  if (!box) return;
+  box.replaceChildren();
+  const client=state.approvals.get(state.active);
+  if (!client) return;
+  const card=element('section','approval-card');
+  card.append(element('strong',null,'Разрешить выполнение кода?'),element('p','muted',
+    (client.tool==='python_exec'?'Python':'Bash')+' · Только в песочнице этого чата, без сети.'));
+  const code=element('pre','sandbox-output',client.source);
+  card.append(code);
+  const info=element('p','feedback');
+  info.setAttribute('aria-live','polite');
+  card.append(info);
+  const expired=()=>Date.now()>=client.expires;
+  if (expired()) {feedback(info,'Время подтверждения истекло.');box.append(card);return;}
+  if (client.decision!=null) {
+    feedback(info,client.decision?'Выполнение разрешено. Ждём результат…':'Запуск отклонён.');
+    box.append(card); return;
+  }
+  const controls=element('div','file-actions');
+  const choose=async approve=>{
+    if (client.pending || expired() || state.active!==client.chat || state.approvals.get(client.chat)!==client) return;
+    client.pending=true; yes.disabled=true; no.disabled=true;
+    try {
+      await api(chatPath(client.chat)+'/sandbox-approval/'+encodeURIComponent(client.id),{
+        method:'POST',body:{approve},
+      });
+      client.decision=approve;
+      if (state.active===client.chat && state.approvals.get(client.chat)===client) renderApprovals();
+    } catch(e) {if (card.isConnected) feedback(info,errors(e),'error');}
+    finally {client.pending=false; if (card.isConnected && !expired()) {yes.disabled=false; no.disabled=false;}}
+  };
+  const yes=button('Разрешить этот код',()=>choose(true),'button primary');
+  const no=button('Отклонить',()=>choose(false),'button quiet');
+  yes.disabled=no.disabled=Boolean(client.pending);
+  controls.append(yes,no); card.append(controls); box.append(card);
+}
+function sandboxRequest(id,data) {
+  if (typeof data?.id!=='string' || typeof data?.source!=='string' ||
+      !['bash_exec','python_exec'].includes(data.tool)) return;
+  const timeout=Math.min(300,Math.max(1,Number(data.expires_in_seconds)||1));
+  const client={id:data.id,chat:id,source:data.source,tool:data.tool,expires:Date.now()+1000*timeout};
+  state.approvals.set(id,client);
+  if (state.active===id) {renderApprovals(); scrollFeed(true);}
+  setTimeout(()=>{
+    if (state.approvals.get(id)===client && state.active===id) renderApprovals();
+  },(1000*timeout)+20);
+}
+function sandboxResult(id,data,output) {
+  const client=state.approvals.get(id);
+  if (client?.id===data.id) {
+    state.approvals.delete(id);
+    if (state.active===id) renderApprovals();
+  }
+  if (state.active!==id || !output?.isConnected) return;
+  const row=output.closest('.message');
+  const details=element('details','sandbox-result');
+  const summary={
+    completed:'Песочница: выполнение завершено',failed:'Песочница: выполнение не удалось',
+    denied:'Песочница: запуск отклонён',
+  }[data.state] ?? 'Песочница: результат';
+  details.append(element('summary',null,summary));
+  if (client?.id===data.id) {
+    details.append(element('p','muted',client.tool==='python_exec'?'Код Python':'Код Bash'),element('pre','sandbox-output',client.source));
+  }
+  if (Number.isInteger(data.exit_code) && data.state!=='denied') details.append(element('p','muted','Код завершения: '+data.exit_code));
+  if (data.truncated) details.append(element('p','muted','Вывод сокращён.'));
+  if (data.error) details.append(element('p','feedback',errors({message:data.error},'Не удалось выполнить код.')));
+  for (const [label,value] of [['Вывод (stdout)',data.stdout],['Ошибки (stderr)',data.stderr]]) {
+    if (typeof value==='string' && value) details.append(element('p','muted',label),element('pre','sandbox-output',value.slice(0,50000)));
+  }
+  row.append(details);
+  showMessageFiles(row,id,data.files);
+  refreshFileStrip(id);
+}
 function toolStatus(data) {
   const name = {
     provider:'Модель', file_list:'Список файлов', file_read:'Чтение файла', file_write:'Запись файла',
-    memory_list:'Память', execute_skill:'Шаблон задачи',
+    memory_list:'Память', execute_skill:'Шаблон задачи', python_exec:'Песочница Python', bash_exec:'Песочница Bash',
   }[data.name] ?? 'Инструмент';
-  const action = {running:'в работе',done:'готово',failed:'ошибка'}[data.state];
+  const action = {running:'в работе',waiting:'ожидает подтверждения',done:'готово',failed:'ошибка'}[data.state];
   return action ? name+' · '+action : 'Обрабатываем запрос…';
 }
 
 async function send(event) {
   event.preventDefault();
-  if (state.busy || !state.loaded) return;
+  if (state.busy || state.uploading || !state.loaded) return;
   const prompt = q('#prompt'), provider_id = q('#provider').value, model = q('#model').readOnly ? '' : q('#model').value.trim(), content = prompt.value.trim();
   if (!content || !provider_id) return;
   if (new TextEncoder().encode(content).length > 24000) {showError('Сообщение превышает 24 000 байт в кодировке UTF-8.'); return;}
   const epoch = state.epoch;
   const controller = new AbortController();
-  const run = {controller, phase:'starting'};
+  const run = {controller, phase:'starting', id:state.active};
   state.busy = run;
   syncSend(); showError('');
   let id = state.active, view;
@@ -376,18 +608,10 @@ async function send(event) {
     if (id == null) {
       const firstText = content.split('\n')[0];
       const title = Array.from(firstText).slice(0,40).join('');
-      const chat = await api('/chats',{method:'POST',signal:controller.signal,body:{title}});
-      if (epoch !== state.epoch) return;
-      state.chats.unshift(chat);
-      if (state.active == null) {
-        state.active = chat.id; ++state.view;
-        const draft = state.drafts.get('');
-        if (draft) state.drafts.set(chat.id,draft);
-        resetFeed(); renderChats(); drawer(false); refreshFileStrip(chat.id);
-      } else renderChats();
-      state.drafts.delete('');
-      id = chat.id;
+      id = await persistChat(title,{epoch,view:state.view,signal:controller.signal});
+      if (id==null || epoch!==state.epoch) return;
     }
+    run.id=id;
     view = state.view;
     if (state.active === id) {
       if (prompt.value.trim() === content) prompt.value = '';
@@ -417,6 +641,12 @@ async function send(event) {
         status = '';
       }
       if (type === 'status') status = toolStatus(data);
+      if (type === 'sandbox_approval') sandboxRequest(id,data);
+      if (type === 'sandbox_result') sandboxResult(id,data,output);
+      if (type === 'workspace_files' && state.active===id && output?.isConnected) {
+        showMessageFiles(output.parentElement,id,data.files);
+        refreshFileStrip(id);
+      }
       if (type === 'error') throw new Error(providerError(data));
       if (!frame) frame = requestAnimationFrame(update);
     });
@@ -427,11 +657,12 @@ async function send(event) {
     failure = cancelled ? 'Генерация остановлена.' : errors(e);
     if (epoch === state.epoch && state.active === id && view === state.view && output?.isConnected) {
       output.innerHTML = md(answer);
-      if (!answer) output.parentElement.remove();
+      if (!answer && !output.parentElement.querySelector('.sandbox-result,.message-files')) output.parentElement.remove();
     }
   } finally {
     if (frame) cancelAnimationFrame(frame);
     if (state.busy === run) state.busy = null;
+    if (state.approvals.has(id)) {state.approvals.delete(id); if (state.active===id) renderApprovals();}
     if (epoch === state.epoch && q('#prompt')) {
       syncSend();
       if (state.active === id && id != null) refreshFileStrip(id);
@@ -509,6 +740,7 @@ async function files() {
       sandboxOut.hidden = true; sandboxOut.textContent = '';
       feedback(sandboxInfo,'Выполняем в песочнице…');
       try {
+        if (!confirm('Запустить введённый код в песочнице этого чата?')) {feedback(sandboxInfo);return;}
         const result = await api(chatPath(id)+'/sandbox',{method:'POST',body:{tool,source}});
         sandboxOut.textContent = result.stdout || 'Нет вывода.';
         sandboxOut.hidden = false;
@@ -536,9 +768,18 @@ async function refreshFileStrip(id) {
     const strip = q('#file-strip');
     const items = (list ?? []).slice().sort((a,b)=>a.name.localeCompare(b.name));
     strip.replaceChildren();
-    for (const file of items.slice(0,4)) strip.append(downloadLink(id,file,'file-chip'));
-    if (items.length > 4) strip.append(button('+'+(items.length-4)+' файл(ов)',files,'button quiet file-chip'));
+    const chips=q('#composer-files');
+    chips.replaceChildren();
+    for (const file of items.slice(0,4)) {
+      strip.append(downloadLink(id,file,'file-chip'));
+      chips.append(downloadLink(id,file,'file-chip'));
+    }
+    if (items.length > 4) {
+      strip.append(button('+'+(items.length-4)+' файл(ов)',files,'button quiet file-chip'));
+      chips.append(button('Все файлы ('+items.length+')',files,'button quiet file-chip'));
+    }
     strip.hidden = !items.length;
+    chips.hidden = !items.length;
   } catch { /* Files panel reports the storage error when open. */ }
 }
 function size(bytes) {
@@ -548,7 +789,8 @@ function size(bytes) {
   return (bytes/(1024*1024)).toFixed(1)+' МБ';
 }
 
-function settings() {
+function settings({mode='push'}={}) {
+  syncURL('/settings',mode);
   const box = setSection('settings');
   box.innerHTML = `<h1>Настройки</h1><nav class="tabs" aria-label="Разделы настроек">
     <button class="tab" data-tab="providers" type="button">Провайдеры</button>
@@ -572,14 +814,14 @@ function settings() {
   for (const tab of box.querySelectorAll('.tab')) tab.onclick = () => open(tab.dataset.tab);
   open('providers');
 }
-const providerTypes = {alibaba:'Alibaba Token Plan',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Совместимый с OpenAI'};
+const providerTypes = {alibaba:'Alibaba Token Plan',deepseek:'DeepSeek',openrouter:'OpenRouter',custom:'Совместимый с OpenAI',anthropic_compatible:'Совместимый с Anthropic'};
 function providerSettings(box,preset=null,note='') {
   box.innerHTML = `<h3>Провайдеры моделей</h3><div class="settings-list"></div>
     <h3 id="provider-editor-title"></h3>
     <form class="settings-form">
       <label>Название <input name="name" required maxlength="100" placeholder="Название провайдера"></label>
       <label>Провайдер <select name="kind"></select></label>
-      <label id="base-row">Базовый URL <input name="base_url" type="url" autocomplete="off" placeholder="https://api.example.com/v1"></label>
+      <label id="base-row">Базовый URL <input name="base_url" type="url" autocomplete="off" placeholder="https://api.example.com/v1"><small class="muted" id="base-hint"></small></label>
       <label>Модель по умолчанию <input name="model" required maxlength="200" placeholder="Идентификатор модели у провайдера"></label>
       <label>Ключ API <input name="api_key" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false"></label>
       <small class="muted" id="key-hint"></small><div class="form-actions"><button class="button primary" type="submit">Сохранить провайдера</button></div>
@@ -597,10 +839,21 @@ function providerSettings(box,preset=null,note='') {
   q('#key-hint',box).textContent = preset?.has_key ? 'Ключ уже сохранён. Оставьте поле пустым, чтобы его не менять, или введите новый.' : 'Ключ хранится на сервере и после сохранения не отображается.';
   feedback(info,note);
   const updateBase = () => {
-    const custom = form.elements.kind.value === 'custom';
-    q('#base-row',box).hidden = !custom;
-    form.elements.base_url.required = custom;
-    form.elements.api_key.required = !preset?.has_key || (preset.kind !== form.elements.kind.value || (custom && form.elements.base_url.value.trim().replace(/\/+$/,'') !== String(preset.base_url ?? '').replace(/\/+$/,'')));
+    const kind=form.elements.kind.value;
+    const custom=kind==='custom';
+    const anthropic=kind==='anthropic_compatible';
+    const field=form.elements.base_url;
+    q('#base-row',box).hidden = !(custom || anthropic);
+    field.required = custom;
+    field.placeholder = anthropic ? 'https://api.anthropic.com/v1' : 'https://api.example.com/v1';
+    q('#base-hint',box).textContent=anthropic?'Пустое поле использует официальный API Anthropic. Можно указать базовый адрес или полный адрес /v1/messages.':'Укажите разрешённый администратором HTTPS-адрес API.';
+    let current=(field.value.trim() || (anthropic ? 'https://api.anthropic.com/v1' : '')).replace(/\/+$/,'');
+    if (anthropic && current) {
+      current=current.replace(/\/v1\/messages$/,'/v1');
+      if (!current.endsWith('/v1')) current+='/v1';
+    }
+    const previous=String(preset?.base_url ?? '').replace(/\/+$/,'');
+    form.elements.api_key.required = !preset?.has_key || preset.kind!==kind || ((custom || anthropic) && current!==previous);
   };
   form.elements.kind.onchange = updateBase;
   form.elements.base_url.oninput = updateBase;
@@ -610,7 +863,7 @@ function providerSettings(box,preset=null,note='') {
     event.preventDefault();
     let body = Object.fromEntries(new FormData(form));
     if (body.api_key === '') delete body.api_key;
-    if (body.kind !== 'custom') delete body.base_url;
+    if (body.kind !== 'custom' && body.kind !== 'anthropic_compatible') delete body.base_url;
     if (body.base_url) {
       try {
         const url = new URL(body.base_url);
@@ -948,6 +1201,7 @@ async function gitWorkspace(id) {
 function endSession(note='') {
   ++state.epoch;
   state.busy?.controller.abort(); state.busy = null;
+  state.approvals.clear(); state.uploading=null;
   state.user = null; state.chats = []; state.providers = [];
   state.drafts.clear(); state.models.clear();
   loginPage('login',note);

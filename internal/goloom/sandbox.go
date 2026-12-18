@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,9 +26,11 @@ type sandboxRequest struct {
 	Source string `json:"source"`
 }
 type sandboxResult struct {
-	Stdout    string `json:"stdout"`
-	ExitCode  int    `json:"exit_code"`
-	Truncated bool   `json:"truncated"`
+	Stdout    string      `json:"stdout"`
+	Stderr    string      `json:"stderr"`
+	ExitCode  int         `json:"exit_code"`
+	Truncated bool        `json:"truncated"`
+	Files     []fileEntry `json:"changed_files"`
 }
 
 func validateSandboxConfig(c Config) error {
@@ -52,7 +55,7 @@ func (a *App) sandboxRun(w http.ResponseWriter, r *http.Request, u user) {
 	if !decode(w, r, &input) {
 		return
 	}
-	if input.Tool != "python_exec" && input.Tool != "bash_exec" || len(input.Source) == 0 || len(input.Source) > 32<<10 {
+	if !validSandboxInput(input) {
 		fail(w, 400, "Invalid sandbox tool or script")
 		return
 	}
@@ -61,47 +64,191 @@ func (a *App) sandboxRun(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	defer a.chatRuns.Delete(chat)
-	var e error
+	out, status, e := a.runSandbox(r.Context(), u, chat, input)
+	if e != nil {
+		fail(w, status, e.Error())
+		return
+	}
+	reply(w, 200, out)
+}
+
+func validSandboxInput(input sandboxRequest) bool {
+	return (input.Tool == "python_exec" || input.Tool == "bash_exec") && len(strings.TrimSpace(input.Source)) > 0 && len(input.Source) <= 32<<10 && !strings.ContainsRune(input.Source, 0)
+}
+
+func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandboxRequest) (sandboxResult, int, error) {
+	var out sandboxResult
+	if a.sandbox == nil {
+		return out, 503, errors.New("Sandbox is not configured")
+	}
+	if !validSandboxInput(input) || !idValid(u.ID) || !idValid(chat) {
+		return out, 400, errors.New("Invalid sandbox tool or script")
+	}
 	unlock := a.lockWorkspace(chat)
 	defer unlock()
-	e = a.workspace.MkdirAll(u.ID+"/"+chat, 0700)
-
-	if e != nil {
-		fail(w, 500, "Could not initialize workspace")
-		return
+	var active bool
+	if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN chats c ON c.user_id=u.id WHERE u.id=$1 AND c.id=$2 AND s.id=$3 AND s.expires_at>clock_timestamp() AND s.generation=u.session_generation AND NOT u.blocked)`, u.ID, chat, u.sessionID).Scan(&active); err != nil || !active {
+		return out, 403, errors.New("Sandbox session is no longer authorized")
+	}
+	if e := a.workspace.MkdirAll(u.ID+"/"+chat, 0700); e != nil {
+		return out, 500, errors.New("Could not initialize workspace")
 	}
 	payload, _ := json.Marshal(struct {
 		UserID string `json:"user_id"`
 		ChatID string `json:"chat_id"`
 		sandboxRequest
 	}{u.ID, chat, input})
-	request, e := http.NewRequestWithContext(r.Context(), "POST", "http://sandbox/run", bytes.NewReader(payload))
+	request, e := http.NewRequestWithContext(ctx, "POST", "http://sandbox/run", bytes.NewReader(payload))
 	if e != nil {
-		fail(w, 500, "Could not create sandbox request")
-		return
+		return out, 500, errors.New("Could not create sandbox request")
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+a.cfg.sandboxToken)
 	res, e := a.sandbox.Do(request)
 	if e != nil {
-		fail(w, 502, "Sandbox is unavailable")
-		return
+		return out, 502, errors.New("Sandbox is unavailable")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		switch res.StatusCode {
-		case 429, 503:
-			fail(w, res.StatusCode, "Sandbox is busy or unavailable")
-		default:
-			fail(w, 502, "Sandbox could not run script")
+		if res.StatusCode == 429 || res.StatusCode == 503 {
+			return out, res.StatusCode, errors.New("Sandbox is busy or unavailable")
 		}
+		return out, 502, errors.New("Sandbox could not run script")
+	}
+	d := json.NewDecoder(io.LimitReader(res.Body, (312<<10)+1))
+	if d.Decode(&out) != nil || d.Decode(&struct{}{}) != io.EOF || len(out.Stdout)+len(out.Stderr) > 64<<10 || out.ExitCode < -64 || out.ExitCode > 255 || len(out.Files) > maxFiles {
+		return sandboxResult{}, 502, errors.New("Invalid sandbox response")
+	}
+	for _, f := range out.Files {
+		if !fileName(f.Name) || f.Size < 0 || f.Size > maxFile {
+			return sandboxResult{}, 502, errors.New("Invalid sandbox response")
+		}
+	}
+	if out.Files == nil {
+		out.Files = []fileEntry{}
+	}
+	return out, 200, nil
+}
+
+type pendingSandbox struct {
+	chat, user, session string
+	expires             time.Time
+	reply               chan bool
+}
+
+func (a *App) sandboxApprove(w http.ResponseWriter, r *http.Request, u user) {
+	key := r.PathValue("id")
+	item, ok := a.sandboxApprovals.Load(key)
+	if !ok {
+		fail(w, 404, "Sandbox approval is no longer pending")
 		return
 	}
-	var out sandboxResult
-	d := json.NewDecoder(io.LimitReader(res.Body, (256<<10)+1))
-	if d.Decode(&out) != nil || d.Decode(&struct{}{}) != io.EOF || len(out.Stdout) > 128<<10 {
-		fail(w, 502, "Invalid sandbox response")
+	pending := item.(*pendingSandbox)
+	if pending.chat != r.PathValue("chat") || pending.user != u.ID || pending.session != u.sessionID || !time.Now().Before(pending.expires) {
+		fail(w, 404, "Sandbox approval is no longer pending")
 		return
 	}
-	reply(w, 200, out)
+	var input struct {
+		Approve *bool `json:"approve"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	if input.Approve == nil {
+		fail(w, 400, "Choose whether to run this script")
+		return
+	}
+	if !a.sandboxApprovals.CompareAndDelete(key, pending) || !time.Now().Before(pending.expires) {
+		fail(w, 404, "Sandbox approval is no longer pending")
+		return
+	}
+	pending.reply <- *input.Approve
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type sandboxEvent struct {
+	ID        string      `json:"id"`
+	Tool      string      `json:"tool"`
+	State     string      `json:"state"`
+	Stdout    string      `json:"stdout"`
+	Stderr    string      `json:"stderr"`
+	ExitCode  *int        `json:"exit_code"`
+	Truncated bool        `json:"truncated"`
+	Files     []fileEntry `json:"files"`
+	Error     string      `json:"error,omitempty"`
+}
+
+func (a *App) sandboxTool(ctx context.Context, s streamEvent, u user, chat string, t toolCall) (string, []fileEntry) {
+	if a.sandbox == nil || u.sessionID == "" {
+		return "Error: sandbox is unavailable", nil
+	}
+	var args struct {
+		Source string `json:"source"`
+	}
+	d := json.NewDecoder(strings.NewReader(t.Function.Args))
+	d.DisallowUnknownFields()
+	input := sandboxRequest{Tool: t.Function.Name}
+	if d.Decode(&args) != nil || d.Decode(&struct{}{}) != io.EOF {
+		return "Error: malformed sandbox arguments", nil
+	}
+	input.Source = args.Source
+	if !validSandboxInput(input) {
+		return "Error: invalid or oversized sandbox script", nil
+	}
+	const wait = 30 * time.Second
+	key := id()
+	pending := &pendingSandbox{chat: chat, user: u.ID, session: u.sessionID, expires: time.Now().Add(wait), reply: make(chan bool, 1)}
+	a.sandboxApprovals.Store(key, pending)
+	defer a.sandboxApprovals.Delete(key)
+	event := sandboxEvent{ID: key, Tool: input.Tool, State: "denied", Files: []fileEntry{}}
+	sendResult := func() (string, []fileEntry) {
+		if e := s.send("sandbox_result", event); e != nil {
+			return "Error: client disconnected", nil
+		}
+		raw, _ := json.Marshal(event)
+		return string(raw), event.Files
+	}
+	if e := s.send("sandbox_approval", map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "expires_in_seconds": int(wait.Seconds())}); e != nil {
+		return "Error: client disconnected", nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	heartbeat := time.NewTicker(8 * time.Second)
+	defer heartbeat.Stop()
+	waiting := true
+	for waiting {
+		select {
+		case <-ctx.Done():
+			return "Error: request ended before approval", nil
+		case <-timer.C:
+			event.Error = "Sandbox approval expired"
+			return sendResult()
+		case <-heartbeat.C:
+			if s.send("status", map[string]string{"name": input.Tool, "state": "waiting"}) != nil {
+				return "Error: client disconnected", nil
+			}
+		case approve := <-pending.reply:
+			if !approve || !time.Now().Before(pending.expires) {
+				event.Error = "Sandbox execution was not approved"
+				return sendResult()
+			}
+			waiting = false
+		}
+	}
+	if ctx.Err() != nil {
+		return "Error: request ended before execution", nil
+	}
+	out, _, e := a.runSandbox(ctx, u, chat, input)
+	if e != nil {
+		event.State = "failed"
+		event.Error = e.Error()
+		return sendResult()
+	}
+	event.State = "completed"
+	if out.ExitCode != 0 {
+		event.State = "failed"
+		event.Error = fmt.Sprintf("Script exited with code %d", out.ExitCode)
+	}
+	event.Stdout, event.Stderr, event.ExitCode, event.Files, event.Truncated = out.Stdout, out.Stderr, &out.ExitCode, out.Files, out.Truncated
+	return sendResult()
 }

@@ -1,7 +1,8 @@
 export class ApiError extends Error {
-  constructor(status, text) {
+  constructor(status, text, code) {
     super(text);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -19,9 +20,9 @@ export async function api(path, {method = 'GET', body, signal, stream = false} =
     if (response.status === 401 && !path.startsWith('/auth/') && path !== '/me' && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('goloom:session-expired'));
     }
-    let details;
-    try { details = (await response.json()).error; } catch { /* non-JSON proxy error */ }
-    throw new ApiError(response.status, typeof details === 'string' ? details : `Ошибка запроса (${response.status})`);
+    let details, code;
+    try { ({error: details, code} = await response.json()); } catch { /* non-JSON proxy error */ }
+    throw new ApiError(response.status, typeof details === 'string' ? details : `Ошибка запроса (${response.status})`,code);
   }
   if (response.status === 204) return null;
   if (stream) {

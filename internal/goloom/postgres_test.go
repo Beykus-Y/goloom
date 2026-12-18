@@ -141,6 +141,28 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	if out := strings.TrimSpace(req("GET", "/api/memory", "", ck2, 200).Body.String()); out != "[]" {
 		t.Fatal("cross-owner memory", out)
 	}
+	// Validate provider form errors and reuse the same write-only storage for Messages API.
+	for _, check := range []struct{ body, code string }{
+		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"http://fixture.example","model":"offline","api_key":"fixture"}`, "invalid_provider_url"},
+		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"https://unknown.example","model":"offline","api_key":"fixture"}`, "provider_host_not_allowed"},
+		{`{"name":"Fixture","kind":"anthropic_compatible","base_url":"https://fixture.example","model":"offline"}`, "provider_api_key_required"},
+	} {
+		got := req("POST", "/api/providers", check.body, ck1, 400).Body.String()
+		if !strings.Contains(got, `"code":"`+check.code+`"`) {
+			t.Fatal(got)
+		}
+	}
+	var configured provider
+	claudeKey := "no-live-claude-test-key"
+	saved := req("POST", "/api/providers", `{"name":"Claude fixture","kind":"anthropic_compatible","base_url":"https://fixture.example/gateway","model":"claude-fixture","api_key":"no-live-claude-test-key"}`, ck1, 201).Body.Bytes()
+	if e = json.Unmarshal(saved, &configured); e != nil || strings.Contains(string(saved), claudeKey) || configured.URL != "https://fixture.example/gateway/v1" || !configured.HasKey {
+		t.Fatal(configured, e)
+	}
+	var encrypted []byte
+	if e = db.QueryRow(ctx, `SELECT secret FROM providers WHERE id=$1`, configured.ID).Scan(&encrypted); e != nil || strings.Contains(string(encrypted), claudeKey) {
+		t.Fatal("Anthropic credential stored in cleartext", e)
+	}
+	req("PUT", "/api/providers/"+configured.ID, `{"name":"Claude switched","kind":"custom","base_url":"https://fixture.example/gateway/v1","model":"claude-fixture"}`, ck1, 400)
 	var p provider
 	pBody := req("POST", "/api/providers", `{"name":"Fixture","kind":"custom","base_url":"https://fixture.example/v1","model":"offline","api_key":"no-production-key"}`, ck1, 201).Body.Bytes()
 	if e = json.Unmarshal(pBody, &p); e != nil || strings.Contains(string(pBody), "no-production-key") {

@@ -185,8 +185,8 @@ func TestAgentWithRealHTTPAndTools(t *testing.T) {
 	defer stub.Close()
 	a.client = stub.Client()
 	rec := httptest.NewRecorder()
-	out, e := a.runAgent(context.Background(), streamEvent{rec}, func(context.Context) (string, string, string, error) {
-		return stub.URL + "/v1", "fixture", "local", nil
+	out, e := a.runAgent(context.Background(), streamEvent{rec}, func(context.Context) (string, string, string, string, error) {
+		return stub.URL + "/v1", "fixture", "local", "", nil
 	}, u, c, []completionMessage{{Role: "user", Content: "make a note"}})
 	if e != nil || out != "Saved." || !strings.Contains(rec.Body.String(), "event: status") || !strings.Contains(rec.Body.String(), "event: delta") {
 		t.Fatal(out, e, rec.Body.String())
