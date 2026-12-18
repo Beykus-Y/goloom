@@ -35,7 +35,7 @@ func (p *pulseWire) decorate(b map[string]any, m []completionMessage) {
 	}
 	b["goloom_sync"] = p
 	for i := len(m) - 1; i >= 0; i-- {
-		if len(m[i].media) > 0 {
+		if m[i].Role == "user" && len(m[i].media) > 0 {
 			mixed := make([]any, len(m))
 			for j := range m {
 				mixed[j] = m[j]

@@ -276,7 +276,7 @@ func TestLocalPulseProtocol(t *testing.T) {
 	history := []completionMessage{{Role: "user", Content: "Edit check.txt"}}
 	recorder := httptest.NewRecorder()
 	answer, err := a.runAgent(ctx, newStream(recorder), authorize, user{ID: uid}, chatID, history, options)
-	if err != nil || answer != "verified edit" || !strings.Contains(recorder.Body.String(), "file_edit") || !strings.Contains(recorder.Body.String(), "file_read") {
+	if err != nil || answer != "verified edit" || !strings.Contains(recorder.Body.String(), "apply_diff") || !strings.Contains(recorder.Body.String(), "file_search") || !strings.Contains(recorder.Body.String(), "file_read") {
 		t.Fatal(err, answer)
 	}
 }

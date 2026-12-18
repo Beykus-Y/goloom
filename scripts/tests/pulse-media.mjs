@@ -110,6 +110,31 @@ try {
     assert.deepEqual(acks,mime==='image/jpeg'?['mcp_built','mcp_reread'].map(stage=>({stage,count:1,bytes:bytes.length,mimeType:mime})):[]);
     await rpc('read_task_image',reread,_meta,true); // cannot revive a finished lease
   }
+  // A file read mid-task is a tool receipt, not another user attachment.
+  const schema={type:'function',function:{name:'workspace_image',description:'View chat file',parameters:{type:'object',properties:{path:{type:'string'}},required:['path']}}};
+  const headers={...json,Authorization:'Bearer '+cfg.API_KEY,'X-Session-Id':sid};
+  const waiting=rpc('wait_for_work',args);
+  const opening=request('/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model,stream:true,reasoning_effort:'high',tools:[schema],messages:[{role:'user',content:'Read a stored file'}]})});
+  const taskId=(await waiting).structuredContent.taskId;
+  const invocation={taskId,requestId:'image-fixture',name:'workspace_image',args:{path:'fixture.png'}};
+  const pending=rpc('invoke_client_tool',invocation);
+  const opened=await(await opening).text();
+  const idLine=opened.split('\n').filter(l=>l.startsWith('data: {')).map(l=>JSON.parse(l.slice(6))).find(p=>p.choices?.[0]?.delta?.tool_calls?.[0]?.id);
+  const callId=idLine?.choices[0].delta.tool_calls[0].id;assert.ok(callId,'Relay emitted a tool call ID');
+  const data=jpeg.stdout.toString('base64');
+  const payload=JSON.stringify({model,stream:true,reasoning_effort:'high',messages:[{role:'tool',tool_call_id:callId,content:[{type:'text',text:'Inspect the image block'},{type:'image',mimeType:'image/jpeg',data}]}]});
+  const foreign=await request('/v1/goloom/sync-v1',{method:'POST',headers:{...headers,'X-Session-Id':randomBytes(32).toString('hex')},body:payload});
+  assert.match(await foreign.text(),/No live tool invocation/);
+  const continuation=request('/v1/goloom/sync-v1',{method:'POST',headers,body:payload});
+  let got=await pending;
+  if(got.structuredContent.state==='pending')got=await rpc('poll_tool_result',{taskId,callId:got.structuredContent.callId});
+  assert.equal(got.structuredContent.state,'completed');
+  assert.deepEqual(got.content.filter(b=>b.type==='image'),[{type:'image',mimeType:'image/jpeg',data}]);
+  assert.ok(!JSON.stringify(got.structuredContent).includes(data));
+  assert.ok(got.content.filter(b=>b.type==='text').every(b=>!b.text.includes(data)));
+  await rpc('deliver_work',{taskId,text:'tool image verified'});
+  assert.match(await(await continuation).text(),/tool image verified/);
+  console.log('PASS image tool receipt: same-lease typed JPEG in actual invoke/poll MCP response, no base64 in text/structured content, wrong session rejected.');
   console.log('PASS real Relay → Dot MCP: random PNG pixels; JPEG binary + two SSE receipts; image-free control, discovery, cross-worker/duplicate/finished reads denied. Hosted Dots vision not tested.');
 } finally {
   app.scheduler.close();server.close();server.closeAllConnections();db.close();

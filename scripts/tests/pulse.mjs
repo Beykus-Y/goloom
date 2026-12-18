@@ -43,7 +43,9 @@ const serve=async()=>{
   const before=await call('before','file_read',range);
   assert.equal(before.untrusted_file_data,'ok');
   assert.equal(before.total_lines,1);
-  const edit=await call('edit','file_edit',{path:'check.txt',old_str:'ok',new_str:'verified'});
+  const found=await call('find','file_search',{query:'ok'});
+  assert.equal(found.matches[0].path,'check.txt');
+  const edit=await call('edit','apply_diff',{path:'check.txt',patch:'--- a/check.txt\n+++ b/check.txt\n@@ -1 +1 @@\n-ok\n\\ No newline at end of file\n+verified\n'});
   assert.equal(edit.name,'check.txt');
   const after=await call('after','file_read',range);
   assert.equal(after.untrusted_file_data,'verified');
@@ -60,7 +62,7 @@ try {
   const counts=app.telemetry.snapshot().summaryByMode;
   assert.equal(counts.warm_pool.completed,2);
   assert.equal(counts.hot_session.completed,1);
-  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → edit → read through GoLoom.');
+  console.log('Pulse Relay verified warm dispatch, same-session follow-up and read → literal search → apply_diff → read through GoLoom.');
 } finally {
   app.scheduler.close();
   server.close();

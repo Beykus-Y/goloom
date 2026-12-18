@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,14 +25,19 @@ func (a *App) pulseWorkspaceSpecs() []toolSpec {
 	p["path"] = map[string]any{"type": "string"}
 	p["offset"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 5000}
 	tools := []toolSpec{open,
+		spec("workspace_info", "Show the virtual working directory (/workspace) and this chat's top-level files. No host paths."),
+		spec("workspace_image", "Inspect a stored PNG/JPEG by basename from workspace_info. Actual image pixels arrive in the MCP tool result content, not text: inspect each image block. Only this chat; no host paths, directories or URLs.", "path"),
 		read,
 		spec("file_edit", "Replace one exact occurrence in an existing nested repository source or a top-level chat text file. Empty old_str creates a new top-level file only. Review source changes in the GitHub panel.", "path", "old_str", "new_str"),
-		spec("github_sync", "Read GitHub CI via ci_status, for the current attached snapshot only. Publication requires independent review and confirmation in the GitHub workspace panel.", "action"),
+		gitInspectSpec(),
 	}
+	tools = append(tools, pulseCodingSpecs()...)
 	if a.sandbox != nil {
-		tools = append(tools, spec("sandbox_exec", "Propose an exact Bash command for an offline container. The user must approve it from this chat before it runs; never put secrets in a command.", "cmd"))
+		t := spec("sandbox_exec", "Propose Python or Bash (including sed/grep) for an offline, temporary sandbox using selected chat files. The user must approve the exact language and code in this chat. No host shell, network or credentials.", "cmd")
+		t.Function.Parameters["properties"].(map[string]any)["language"] = map[string]any{"type": "string", "enum": []string{"bash", "python"}, "description": "Defaults to bash for older clients."}
+		tools = append(tools, t)
 	}
-	return tools
+	return append(tools, skillSpec())
 }
 
 func decodeToolArgs(raw string, v any) bool {
@@ -58,6 +60,19 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 	}
 	dir := u.ID + "/" + chat
 	switch t.Function.Name {
+	case "workspace_info":
+		if !decodeToolArgs(t.Function.Args, &struct{}{}) {
+			return "Error: workspace_info takes no arguments", nil
+		}
+		unlock := a.lockWorkspace(chat)
+		defer unlock()
+		entries, err := a.fileEntries(dir)
+		if err != nil {
+			return "Error: workspace unavailable", nil
+		}
+		return toolJSON(map[string]any{"cwd": "/workspace", "files": entries}), nil
+	case "execute_skill":
+		return a.executeSkill(t.Function.Args), nil
 	case "repo_open":
 		var in struct {
 			Repo   string `json:"repo"`
@@ -69,8 +84,8 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 			return "Error: invalid repo_open arguments", nil
 		}
 		repo, ref := strings.ToLower(strings.TrimSpace(in.Repo)), strings.TrimSpace(in.Ref)
-		if !a.cfg.gitRepos[repo] || !gitBranchValid(ref) || (in.Path != "" && !sourcePath(in.Path)) || in.Offset < 0 || in.Offset > 5000 {
-			return "Error: choose an allowed public repository and a valid branch", nil
+		if !gitRepoValid(repo) || !gitBranchValid(ref) || (in.Path != "" && !sourcePath(in.Path)) || in.Offset < 0 || in.Offset > 5000 {
+			return "Error: use a public GitHub repository (owner/name) and an existing branch", nil
 		}
 		ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
 		defer cancel()
@@ -90,12 +105,16 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 			return "Error: " + e.Error(), nil
 		}
 		return toolJSON(page), nil
+	case "apply_diff":
+		return a.pulseApplyDiff(ctx, u, chat, t.Function.Args)
+	case "file_search":
+		return a.pulseFileSearch(ctx, u, chat, t.Function.Args), nil
 	case "file_read":
 		var in struct {
 			Path       string
 			Start, End int
 		}
-		if !decodeToolArgs(t.Function.Args, &in) || !fileName(in.Path) && !sourcePath(in.Path) && !pulseLogPath(in.Path) || in.Start < 1 || in.End < in.Start || in.End-in.Start >= 250 {
+		if !decodeToolArgs(t.Function.Args, &in) || !codingPath(in.Path) && !pulseLogPath(in.Path) || in.Start < 1 || in.End < in.Start || in.End-in.Start >= 250 {
 			return "Error: invalid line range (maximum 250 lines)", nil
 		}
 		unlock := a.lockWorkspace(chat)
@@ -121,6 +140,9 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 			}
 			return pulseReadLines(raw, in.Start, in.End), nil
 		} else {
+			if e = a.codingCheckTop(ctx, u, chat, in.Path); e != nil {
+				return "Error: " + e.Error(), nil
+			}
 			f, st, e = a.openFile(dir, in.Path)
 		}
 		if e != nil {
@@ -141,7 +163,7 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 			Old  *string `json:"old_str"`
 			New  *string `json:"new_str"`
 		}
-		if !decodeToolArgs(t.Function.Args, &in) || (!fileName(in.Path) && !sourcePath(in.Path)) || in.Old == nil || in.New == nil || len(*in.Old) > 32<<10 || len(*in.New) > 32<<10 || strings.ContainsRune(*in.New, 0) {
+		if !decodeToolArgs(t.Function.Args, &in) || !codingPath(in.Path) || in.Old == nil || in.New == nil || len(*in.Old) > 32<<10 || len(*in.New) > 32<<10 || strings.ContainsRune(*in.New, 0) {
 			return "Error: invalid exact edit", nil
 		}
 		if strings.Contains(in.Path, "/") {
@@ -156,15 +178,11 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 			// No file card: nested source is reviewed via Git status/diff, not the public download route.
 			return toolJSON(entry), nil
 		}
-		if a.db != nil {
-			if st, e := a.gitBase(ctx, u, chat); e == nil {
-				if sha, exists := st.Manifest[in.Path]; exists && sha == "" {
-					return "Error: imported path is protected", nil
-				}
-			}
-		}
 		unlock := a.lockWorkspace(chat)
 		defer unlock()
+		if e := a.codingCheckTop(ctx, u, chat, in.Path); e != nil {
+			return "Error: " + e.Error(), nil
+		}
 		source := *in.New
 		if *in.Old != "" {
 			f, st, e := a.openFile(dir, in.Path)
@@ -194,38 +212,7 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 		}
 		return toolJSON(entry), []fileEntry{entry}
 	case "github_sync":
-		var in struct {
-			Action string `json:"action"`
-		}
-		if !decodeToolArgs(t.Function.Args, &in) {
-			return "Error: invalid GitHub action", nil
-		}
-		if in.Action == "push" || in.Action == "open_pr" {
-			return "Error: GitHub publication requires the user's separate review; use the workspace panel", nil
-		}
-		if in.Action != "ci_status" {
-			return "Error: unknown GitHub action", nil
-		}
-		st, e := a.gitBase(ctx, u, chat)
-		if e != nil {
-			return "Error: no authorized workspace snapshot", nil
-		}
-		key, e := a.gitKey(ctx, u.ID)
-		if e != nil {
-			return "Error: could not use GitHub access", nil
-		}
-		var data struct {
-			Total int `json:"total_count"`
-			Runs  []struct {
-				Name, Status, Conclusion string
-				URL                      string `json:"html_url"`
-			} `json:"workflow_runs"`
-		}
-		endpoint := fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=%s", st.Repo, url.QueryEscape(st.Head), strconv.Itoa(10))
-		if e = a.gitJSON(ctx, key, "GET", endpoint, nil, &data); e != nil {
-			return "Error: GitHub CI status unavailable", nil
-		}
-		return toolJSON(data), nil
+		return a.gitInspect(ctx, u, chat, t.Function.Args), nil
 	}
 	return "Error: unknown Pulse workspace tool", nil
 }

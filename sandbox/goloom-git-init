@@ -1,0 +1,77 @@
+#!/usr/local/bin/python3
+"""Opt-in native Git for a single offline GoLoom job, not an upstream clone."""
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MAX_BYTES = 4 << 20
+MAX_FILES = 80
+MAX_ENTRIES = 192
+
+
+def main():
+    root = Path.cwd()
+    if os.path.lexists(root / ".git"):
+        raise ValueError("A local repository already exists")
+    names = []
+    total = 0
+    count = 0
+    dirs = [(root, 0)]
+    while dirs:
+        folder, depth = dirs.pop()
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                count += 1
+                if count > MAX_ENTRIES:
+                    raise ValueError("Too many workspace entries")
+                if entry.name.startswith("."):
+                    raise ValueError("Refusing hidden paths in the Git input")
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    if depth >= 7:
+                        raise ValueError("Directory depth exceeds limit")
+                    dirs.append((Path(entry.path), depth + 1))
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Only regular input files are supported")
+                total += info.st_size
+                names.append(os.path.relpath(entry.path, root))
+                if len(names) > MAX_FILES or total > MAX_BYTES:
+                    raise ValueError("Local Git input limit: 80 files / 4 MiB")
+    disk = os.statvfs(root)
+    if disk.f_bavail * disk.f_frsize < total + (2 << 20):
+        raise ValueError("Insufficient workspace tmpfs for local Git")
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "",
+           "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+           "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00"}
+    deadline = time.monotonic() + 8
+    def git(*args):
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            raise ValueError("Local Git setup timed out")
+        subprocess.run(["/usr/bin/git", "--literal-pathspecs", *args],
+                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=remain)
+    git("init", "--quiet", "--template=", "--initial-branch=work", ".")
+    for key, value in (("core.hooksPath", "/dev/null"), ("protocol.allow", "never"),
+                       ("credential.helper", ""), ("gc.auto", "0"),
+                       ("user.name", "GoLoom Sandbox"), ("user.email", "sandbox@localhost")):
+        git("config", "--local", key, value)
+    if names:
+        git("add", "--force", "--", *sorted(names))
+    git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "Local workspace inputs (not upstream HEAD)")
+    print("Local Git ready (disposable work branch, no remote; upstream SHA not retained).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        message = str(err) if isinstance(err, ValueError) else "Local Git setup failed"
+        sys.exit(message)

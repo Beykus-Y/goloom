@@ -1,6 +1,7 @@
 import {api} from './api.js';
 import {errorText as errors, providerError} from './errors.js';
 import {mountAdmin, roleText} from './admin.js';
+import {mountSkills} from './skills.js';
 import {markdownRenderer} from './markdown.js';
 import 'katex/dist/katex.min.css';
 import './style.css';
@@ -978,6 +979,7 @@ function settings({mode='push'}={}) {
   box.innerHTML = `<h1>Настройки</h1><nav class="tabs" aria-label="Разделы настроек">
     <button class="tab" data-tab="providers" type="button">Провайдеры</button>
     <button class="tab" data-tab="memory" type="button">Память</button>
+    <button class="tab" data-tab="skills" type="button">Навыки</button>
     <button class="tab" data-tab="git" type="button">Git</button>
     <button class="tab" data-tab="account" type="button">Аккаунт</button>
   </nav><div class="settings-panel"></div>`;
@@ -991,6 +993,7 @@ function settings({mode='push'}={}) {
     panel.replaceChildren(inner);
     if (tabId === 'providers') providerSettings(inner);
     else if (tabId === 'memory') memorySettings(inner);
+    else if (tabId === 'skills') mountSkills(inner,{api,renderMarkdown:md,errorText:errors});
     else if (tabId === 'git') gitSettings(inner);
     else accountSettings(inner);
   }
@@ -1232,7 +1235,9 @@ async function gitSettings(box) {
         <div class="form-actions"><button type="submit" class="button primary">Сохранить настройки Git</button></div>
         <p class="feedback" aria-live="polite"></p>
       </form>`;
-    q('#git-config',box).textContent = config.enabled ? 'Доступны только репозитории, разрешённые администратором. Импорт и отправка изменений запускаются вручную.' : 'Администратор не включил интеграцию с GitHub.';
+    q('#git-config',box).textContent = config.public_read
+      ? 'Читать можно публичные репозитории GitHub без токена. Для отправки нужны токен, разрешение на запись в этот репозиторий и ручное подтверждение.'
+      : config.enabled ? 'Доступны только репозитории, разрешённые администратором. Импорт и отправка изменений запускаются вручную.' : 'Администратор не включил интеграцию с GitHub.';
     const form = q('form',box), info = q('.feedback',box);
     const keyState = q('#git-key-state',box);
     form.elements.author_name.value = config.author_name ?? '';
@@ -1291,7 +1296,7 @@ async function gitWorkspace(id) {
     if (live()) feedback(current,errors(e),'error');
     return;
   }
-  if (!config.enabled || !config.has_key) {
+  if (!config.enabled || !config.has_key && !config.public_read) {
     feedback(current,config.enabled ? 'Сначала добавьте токен GitHub в настройках Git.' : 'Интеграция с GitHub на этом сервере отключена.');
     return;
   }
@@ -1306,24 +1311,31 @@ async function gitWorkspace(id) {
   function importForm() {
     const wrapper = element('div');
     wrapper.innerHTML = `<h3>Импортировать снимок репозитория</h3>
-      <p class="muted">Копирует подходящие файлы из корня публичного репозитория в пустой чат. Папки и история Git не копируются.</p>
+      <p class="muted">Открывает снимок публичного репозитория в пустом чате. Исходники во вложенных папках подгружаются по запросу.</p>
       <form class="settings-form">
-        <label>Разрешённый репозиторий <select name="repo" required></select></label>
+        <label>Репозиторий ${config.public_read ? '<input name="repo" maxlength="140" autocomplete="off" spellcheck="false" placeholder="владелец/репозиторий" required>' : '<select name="repo" required></select>'}</label>
         <label>Ветка <input name="branch" value="main" maxlength="200" required></label>
         <div><button class="button primary" type="submit">Импортировать файлы</button></div>
       </form>`;
     const form = q('form',wrapper);
-    for (const repo of listedRepos(config)) form.elements.repo.add(new Option(repo,repo));
-    if (!form.elements.repo.options.length) {
-      form.hidden = true;
-      wrapper.append(element('p','muted','Нет репозиториев, разрешённых для импорта.'));
+    if (!config.public_read) {
+      for (const repo of listedRepos(config)) form.elements.repo.add(new Option(repo,repo));
+      if (!form.elements.repo.options.length) {
+        form.hidden = true;
+        wrapper.append(element('p','muted','Нет репозиториев, разрешённых для импорта.'));
+      }
     }
     form.onsubmit = event => {
       event.preventDefault();
       lock(event.submitter,async()=>{
         try {
           feedback(info,'Импортируем файлы…');
-          const {repo,branch} = Object.fromEntries(new FormData(form));
+          let {repo,branch} = Object.fromEntries(new FormData(form));
+          repo=repo.trim(); branch=branch.trim();
+          if (config.public_read && !/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repo)) {
+            feedback(info,'Укажи GitHub-репозиторий в формате владелец/репозиторий.','error');
+            return;
+          }
           const result = await api(endpoint+'/import',{method:'POST',body:{repo,branch}});
           if (!live()) return;
           await Promise.all([refresh(),refreshFileStrip(id)]);
@@ -1396,6 +1408,10 @@ async function gitWorkspace(id) {
     statusArea.append(list,diffBox);
     if (!total) {
       statusArea.append(element('p','muted','Ни один из этих файлов нельзя отправить.'));
+      return;
+    }
+    if (config.public_read && (status.can_write!==true || !config.has_key)) {
+      statusArea.append(element('p','muted','Просмотр доступен. Для отправки изменений нужны разрешение на запись и токен в настройках Git.'));
       return;
     }
     if (!status.expected_head || !status.preview_id) {

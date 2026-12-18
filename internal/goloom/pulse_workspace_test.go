@@ -72,7 +72,7 @@ func TestPulseSandboxExcerptAndScopedLog(t *testing.T) {
 
 func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	ctx, db, cfg := accessFixture(t)
-	cfg.gitRepos = gitRepos("fixture/project")
+	cfg.gitRepos = nil // Any public GitHub repository is readable without a publication grant.
 	a, e := New(ctx, cfg, db)
 	if e != nil {
 		t.Fatal(e)
@@ -85,13 +85,23 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	nextHead := strings.Repeat("d", 40)
 	var mutations atomic.Int32
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/graphql" && r.Header.Get("Authorization") != "" {
+			t.Error("Public reads must never send a stored PAT")
+		}
 		switch r.URL.Path {
+		case "/repos/fixture/private":
+			reply(w, 200, map[string]any{"full_name": "Fixture/Private", "private": true})
 		case "/repos/fixture/project":
 			reply(w, 200, map[string]any{"full_name": "Fixture/Project", "private": false})
 		case "/repos/fixture/project/git/ref/heads/main":
 			reply(w, 200, map[string]any{"object": map[string]string{"sha": head, "type": "commit"}})
 		case "/repos/fixture/project/git/commits/" + head:
-			reply(w, 200, map[string]any{"tree": map[string]string{"sha": tree}})
+			reply(w, 200, map[string]any{"sha": head, "message": "first subject\nnot forwarded", "tree": map[string]string{"sha": tree}, "parents": []any{map[string]string{"sha": sub}}})
+		case "/repos/fixture/project/commits":
+			if r.URL.Query().Get("sha") != head || r.URL.Query().Get("per_page") != "10" {
+				t.Error("unpinned history")
+			}
+			reply(w, 200, []any{map[string]any{"sha": head, "commit": map[string]string{"message": "first subject\nnot forwarded"}}})
 		case "/repos/fixture/project/git/trees/" + tree:
 			reply(w, 200, map[string]any{"tree": []map[string]any{{"path": "README.md", "mode": "100644", "type": "blob", "size": len(content), "sha": blob}, {"path": "src", "type": "tree", "mode": "040000", "sha": sub}}})
 		case "/repos/fixture/project/git/trees/" + sub:
@@ -139,7 +149,14 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 		got, _ := a.pulseWorkspaceTool(ctx, u, room.ID, pulseFixtureCall(name, arg))
 		return got
 	}
-	if got := run("repo_open", `{"repo":"fixture/project","ref":"main"}`); !strings.Contains(got, head) {
+	profile := parseAccess[gitProfile](t, apiAccess(t, h, "PUT", "/api/git/settings", `{"api_key":"offline-fixture-token"}`, ck, 200))
+	if !profile.PublicRead || !profile.Enabled || len(profile.Repos) != 0 || !profile.HasKey {
+		t.Fatal(profile)
+	}
+	if got := run("repo_open", `{"repo":"fixture/private","ref":"main"}`); !strings.Contains(got, "matching public") {
+		t.Fatal(got)
+	}
+	if got := run("repo_open", `{"repo":"fixture/project","ref":"main"}`); !strings.Contains(got, head) || !strings.Contains(got, `"can_write":false`) {
 		t.Fatal(got)
 	}
 	if got := run("repo_open", `{"repo":"fixture/project","ref":"main","path":"src"}`); !strings.Contains(got, "main.go") || strings.Contains(got, ".env") || strings.Contains(got, "escape") || strings.Contains(got, "module") {
@@ -148,7 +165,10 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	if got := run("file_read", `{"path":"src/main.go","start":1,"end":2}`); !strings.Contains(got, "beta") {
 		t.Fatal(got)
 	}
-	if got := run("file_edit", `{"path":"src/main.go","old_str":"beta","new_str":"nested edit"}`); strings.HasPrefix(got, "Error:") {
+	if got := run("file_search", `{"path":"src/main.go","query":"bet"}`); !strings.Contains(got, "beta") {
+		t.Fatal(got)
+	}
+	if got := run("apply_diff", `{"path":"src/main.go","patch":"--- a/src/main.go\n+++ b/src/main.go\n@@ -2 +2 @@\n-beta\n+nested edit\n"}`); strings.HasPrefix(got, "Error:") {
 		t.Fatal(got)
 	}
 	if got := run("file_edit", `{"path":"src/main.go","old_str":"beta","new_str":"repeat"}`); !strings.Contains(got, "conflict") {
@@ -201,12 +221,26 @@ func TestPostgresPulseRepoOpenEditAndCIFixture(t *testing.T) {
 	if mutations.Load() != 0 {
 		t.Fatal("model initiated a remote write")
 	}
-	apiAccess(t, h, "PUT", "/api/git/settings", `{"api_key":"offline-fixture-token"}`, ck, 200)
+	for _, tc := range []struct{ arg, want string }{
+		{`{"action":"log"}`, "first subject"}, {`{"action":"show"}`, sub}, {`{"action":"status"}`, "src/main.go"},
+		{`{"action":"diff","path":"src/main.go"}`, "+nested edit"},
+		{fmt.Sprintf(`{"action":"show","sha":%q}`, nextHead), "choose a commit returned by log"},
+	} {
+		got := run("github_sync", tc.arg)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "not forwarded") {
+			t.Fatal(tc.arg, got)
+		}
+	}
 	status := parseAccess[gitStatus](t, apiAccess(t, h, "GET", route+"/git/status", "", ck, 200))
 	if len(status.Changes) != 2 || status.Changes[1].Name != "src/main.go" {
 		t.Fatal(status)
 	}
 	body := fmt.Sprintf(`{"expected_head":%q,"preview_id":%q,"message":"explicit fixture","confirm":true}`, head, status.PreviewID)
+	apiAccess(t, h, "POST", route+"/git/push", body, ck, 403)
+	if mutations.Load() != 0 || status.CanWrite {
+		t.Fatal("unlisted public repository writable")
+	}
+	a.cfg.gitRepos = gitRepos("fixture/project") // explicitly enable this repo for the following write.
 	apiAccess(t, h, "POST", route+"/git/push", body, ck, 200)
 	if mutations.Load() != 1 {
 		t.Fatal("confirmation did not apply exactly once")
@@ -231,5 +265,16 @@ func TestNestedGitEditMustFitReview(t *testing.T) {
 	}
 	if reviewableGitDiff(tooLarge, tooLarge) {
 		t.Fatal("oversized comparison accepted")
+	}
+}
+
+func TestPublicGitRepositoryRejectsTraversalSegmentsNotRegularNames(t *testing.T) {
+	if !gitRepoValid("example/tool..kit") {
+		t.Fatal("over-restricted public repository name")
+	}
+	for _, bad := range []string{"example/..", "example/.", "example/a/../b", "example/%2e%2e"} {
+		if gitRepoValid(bad) {
+			t.Fatalf("invalid repository name accepted: %s", bad)
+		}
 	}
 }

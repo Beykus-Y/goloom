@@ -50,7 +50,7 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	commits := 0
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		git := r.URL.Path != "/v1/chat/completions"
-		if git && r.Header.Get("Authorization") != "Bearer golden-git-fixture" {
+		if git && ((r.URL.Path == "/graphql" && r.Header.Get("Authorization") != "Bearer golden-git-fixture") || (r.URL.Path != "/graphql" && r.Header.Get("Authorization") != "")) {
 			t.Error("wrong Git fixture secret")
 		}
 		switch r.URL.Path {
@@ -213,7 +213,7 @@ func TestPostgresLocalEndToEnd(t *testing.T) {
 	}
 	groute := "/api/chats/" + gitChat.ID + "/git"
 	req("GET", groute+"/status", "", ck1, 404)
-	req("POST", groute+"/import", `{"repo":"external/not-approved","branch":"main"}`, ck1, 400)
+	req("POST", groute+"/import", `{"repo":"../not-valid","branch":"main"}`, ck1, 400)
 	req("POST", groute+"/import", `{"repo":"Fixture/Approved","branch":"main"}`, ck1, 201)
 	req("GET", groute+"/status", "", ck2, 404)
 	if got := req("GET", "/api/chats/"+gitChat.ID+"/files/README.md", "", ck1, 200).Body.String(); got != string(oldContent) {

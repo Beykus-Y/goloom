@@ -15,7 +15,7 @@ from pathlib import Path
 WORK = Path("/workspace")
 FILE_LIMIT = 12 << 20
 TOTAL_LIMIT = 24 << 20
-FILE_COUNT = 32
+FILE_COUNT = 50
 OUT_LIMIT = 24 << 10
 
 
@@ -33,10 +33,11 @@ def limits():
 
 def collect(source_roots=()):
     # At most 48 additional top-level source directories exist before the command.
-    entries = list(itertools.islice(os.scandir(WORK), FILE_COUNT + len(source_roots) + 1))
-    if len(entries) > FILE_COUNT + len(source_roots):
-        raise ValueError("Too many generated entries")
-    entries = [e for e in entries if e.name not in source_roots]
+    # An opt-in disposable native Git worktree has one private metadata entry.
+    # Exclude it from both the artifact list and the user's file count.
+    with os.scandir(WORK) as listing:
+        visible = (e for e in listing if e.name != ".git" and e.name not in source_roots)
+        entries = list(itertools.islice(visible, FILE_COUNT + 1))
     if len(entries) > FILE_COUNT:
         raise ValueError("Too many generated entries")
     files = []
@@ -111,7 +112,9 @@ def main():
         p = subprocess.Popen(program, cwd=WORK, stdin=subprocess.PIPE, stdout=out,
                              stderr=err, start_new_session=True, preexec_fn=limits,
                              env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp",
-                                  "LANG": "C.UTF-8", "MPLCONFIGDIR": "/tmp/matplotlib"})
+                                  "LANG": "C.UTF-8", "MPLCONFIGDIR": "/tmp/matplotlib",
+                                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                                  "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""})
         try:
             p.communicate(content, timeout=45)
         except subprocess.TimeoutExpired:

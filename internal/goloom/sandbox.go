@@ -112,8 +112,8 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 		if e := rows.Scan(&repo, &f.Name, &f.Data); e != nil {
 			return out, 500, errors.New("Could not load sandbox source selection")
 		}
-		if !a.cfg.gitRepos[repo] {
-			continue
+		if !gitRepoValid(repo) {
+			return out, 422, errors.New("Invalid sandbox source repository")
 		}
 		used += len(f.Data)
 		if len(files) >= gitMaxEntries || used > gitImportBudget || !strings.Contains(f.Name, "/") || !sourcePath(f.Name) || !sourceText(f.Data) {

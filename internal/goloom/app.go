@@ -229,6 +229,8 @@ func (a *App) Handler() http.Handler {
 	m.Handle("POST /api/chats/{chat}/sandbox", a.auth(a.sandboxRun))
 	m.Handle("POST /api/chats/{chat}/sandbox-approval/{id}", a.auth(a.sandboxApprove))
 	m.Handle("POST /api/chats/{chat}/web-fetch", a.auth(a.fetchPage))
+	m.Handle("GET /api/skills", a.auth(a.skillsHTTP))
+	m.Handle("GET /api/skills/{name}", a.auth(a.skillsHTTP))
 	m.Handle("GET /api/me", a.auth(func(w http.ResponseWriter, r *http.Request, u user) { reply(w, 200, u) }))
 	m.Handle("GET /api/chats", a.auth(a.chats))
 	m.Handle("POST /api/chats", a.auth(a.createChat))

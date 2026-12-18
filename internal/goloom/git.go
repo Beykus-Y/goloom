@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
-	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -23,7 +22,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/pmezard/go-difflib/difflib"
 )
 
 const gitHost = "https://api.github.com"
@@ -33,15 +31,16 @@ const gitMaxEntries = 48
 const gitAAD = gitHost + "/personal-access-token"
 
 var gitRepoSyntax = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}$`)
-var gitBranchSyntax = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
+var gitBranchSyntax = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$`)
 var gitSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 type gitProfile struct {
-	Enabled bool     `json:"enabled"`
-	HasKey  bool     `json:"has_key"`
-	Name    string   `json:"author_name"`
-	Email   string   `json:"author_email"`
-	Repos   []string `json:"allowed_repos"`
+	Enabled    bool     `json:"enabled"`
+	PublicRead bool     `json:"public_read"`
+	HasKey     bool     `json:"has_key"`
+	Name       string   `json:"author_name"`
+	Email      string   `json:"author_email"`
+	Repos      []string `json:"allowed_repos"`
 }
 type gitState struct {
 	Repo, Branch, Head string
@@ -54,6 +53,7 @@ type gitChange struct {
 	original string
 }
 type gitStatus struct {
+	CanWrite     bool        `json:"can_write"`
 	Repo         string      `json:"repo"`
 	Branch       string      `json:"branch"`
 	ExpectedHead string      `json:"expected_head"`
@@ -69,20 +69,36 @@ type gitEntry struct {
 }
 
 func gitBranchValid(s string) bool {
-	return gitBranchSyntax.MatchString(s) && !strings.Contains(s, "..") && !strings.HasSuffix(s, ".") && !strings.HasSuffix(s, ".lock")
+	if !gitBranchSyntax.MatchString(s) || strings.Contains(s, "..") || strings.HasSuffix(s, ".") {
+		return false
+	}
+	for _, part := range strings.Split(s, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+func gitRepoValid(repo string) bool {
+	if !gitRepoSyntax.MatchString(repo) {
+		return false
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	// The API owns repository naming. Never allow a traversal segment.
+	return name != "." && name != ".."
 }
 func gitRepos(raw string) map[string]bool {
 	res := map[string]bool{}
 	for _, r := range strings.Split(raw, ",") {
 		r = strings.ToLower(strings.TrimSpace(r))
-		if gitRepoSyntax.MatchString(r) && !strings.Contains(r, "..") && !strings.HasSuffix(r, "/.") {
+		if gitRepoValid(r) {
 			res[r] = true
 		}
 	}
 	return res
 }
 func (a *App) gitSettings(w http.ResponseWriter, r *http.Request, u user) {
-	out := gitProfile{Enabled: len(a.cfg.gitRepos) > 0, Repos: []string{}}
+	out := gitProfile{Enabled: true, PublicRead: true, Repos: []string{}}
 	for repo := range a.cfg.gitRepos {
 		out.Repos = append(out.Repos, repo)
 	}
@@ -90,10 +106,6 @@ func (a *App) gitSettings(w http.ResponseWriter, r *http.Request, u user) {
 	var blob []byte
 	ctx := r.Context()
 	if r.Method == "PUT" {
-		if !out.Enabled {
-			fail(w, 503, "GitHub integration is disabled")
-			return
-		}
 		var in struct {
 			Name  string  `json:"author_name"`
 			Email string  `json:"author_email"`
@@ -187,12 +199,15 @@ func (a *App) gitJSON(ctx context.Context, key, method, endpoint string, payload
 	}
 	return nil
 }
-func (a *App) gitPublic(ctx context.Context, key, repo string) error {
+func (a *App) gitPublic(ctx context.Context, repo string) error {
+	if !gitRepoValid(repo) {
+		return errors.New("Invalid GitHub repository: use owner/name")
+	}
 	var x struct {
 		FullName string `json:"full_name"`
 		Private  *bool
 	}
-	if e := a.gitJSON(ctx, key, "GET", "/repos/"+repo, nil, &x); e != nil {
+	if e := a.gitJSON(ctx, "", "GET", "/repos/"+repo, nil, &x); e != nil {
 		return e
 	}
 	if x.Private == nil || *x.Private || !strings.EqualFold(x.FullName, repo) {
@@ -200,7 +215,7 @@ func (a *App) gitPublic(ctx context.Context, key, repo string) error {
 	}
 	return nil
 }
-func (a *App) gitBlob(ctx context.Context, key, repo, oid string) ([]byte, error) {
+func (a *App) gitBlob(ctx context.Context, repo, oid string) ([]byte, error) {
 	if !gitSHA.MatchString(oid) {
 		return nil, errors.New("Invalid Git blob identifier")
 	}
@@ -208,7 +223,7 @@ func (a *App) gitBlob(ctx context.Context, key, repo, oid string) ([]byte, error
 		Content, Encoding, SHA string
 		Size                   int
 	}
-	if e := a.gitJSON(ctx, key, "GET", "/repos/"+repo+"/git/blobs/"+oid, nil, &b); e != nil {
+	if e := a.gitJSON(ctx, "", "GET", "/repos/"+repo+"/git/blobs/"+oid, nil, &b); e != nil {
 		return nil, e
 	}
 	if b.Size < 0 || b.Size > gitBlobLimit || b.SHA != oid || b.Encoding != "base64" {
@@ -226,12 +241,12 @@ func blobID(b []byte) string {
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
 }
-func (a *App) fetchGitSnapshot(ctx context.Context, key, repo, branch string) (string, []gitEntry, error) {
-	if e := a.gitPublic(ctx, key, repo); e != nil {
+func (a *App) fetchGitSnapshot(ctx context.Context, repo, branch string) (string, []gitEntry, error) {
+	if e := a.gitPublic(ctx, repo); e != nil {
 		return "", nil, e
 	}
 	var ref struct{ Object struct{ SHA, Type string } }
-	if e := a.gitJSON(ctx, key, "GET", "/repos/"+repo+"/git/ref/heads/"+url.PathEscape(branch), nil, &ref); e != nil {
+	if e := a.gitJSON(ctx, "", "GET", "/repos/"+repo+"/git/ref/heads/"+branch, nil, &ref); e != nil {
 		return "", nil, e
 	}
 	head := ref.Object.SHA
@@ -239,7 +254,7 @@ func (a *App) fetchGitSnapshot(ctx context.Context, key, repo, branch string) (s
 		return "", nil, errors.New("Invalid branch head")
 	}
 	var commit struct{ Tree struct{ SHA string } }
-	if e := a.gitJSON(ctx, key, "GET", "/repos/"+repo+"/git/commits/"+head, nil, &commit); e != nil {
+	if e := a.gitJSON(ctx, "", "GET", "/repos/"+repo+"/git/commits/"+head, nil, &commit); e != nil {
 		return "", nil, e
 	}
 	if !gitSHA.MatchString(commit.Tree.SHA) {
@@ -249,7 +264,7 @@ func (a *App) fetchGitSnapshot(ctx context.Context, key, repo, branch string) (s
 		Truncated bool
 		Tree      []gitEntry
 	}
-	if e := a.gitJSON(ctx, key, "GET", "/repos/"+repo+"/git/trees/"+commit.Tree.SHA, nil, &tree); e != nil {
+	if e := a.gitJSON(ctx, "", "GET", "/repos/"+repo+"/git/trees/"+commit.Tree.SHA, nil, &tree); e != nil {
 		return "", nil, e
 	}
 	if tree.Truncated || len(tree.Tree) > 5000 {
@@ -271,8 +286,8 @@ func (a *App) gitImport(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	repo := strings.ToLower(strings.TrimSpace(in.Repo))
 	branch := strings.TrimSpace(in.Branch)
-	if !a.cfg.gitRepos[repo] || !gitBranchValid(branch) {
-		fail(w, 400, "Choose an allowlisted GitHub repository and a simple existing branch name")
+	if !gitRepoValid(repo) || !gitBranchValid(branch) {
+		fail(w, 400, "Use a public GitHub repository in owner/name form and an existing branch name")
 		return
 	}
 	if _, busy := a.chatRuns.LoadOrStore(c, true); busy {
@@ -301,11 +316,10 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 	if bound {
 		return nil, 409, errors.New("Use a new chat for another GitHub snapshot")
 	}
-	key, e := a.gitKey(ctx, u.ID)
-	if e != nil {
-		return nil, 500, errors.New("Could not decrypt GitHub access token")
+	if !gitRepoValid(repo) || !gitBranchValid(branch) {
+		return nil, 400, errors.New("Invalid GitHub repository or branch")
 	}
-	head, entries, e := a.fetchGitSnapshot(ctx, key, repo, branch)
+	head, entries, e := a.fetchGitSnapshot(ctx, repo, branch)
 	if e != nil {
 		return nil, 502, e
 	}
@@ -321,7 +335,7 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 		if !sourceVisible(f.Path) || f.Type != "blob" || f.Mode != "100644" || !gitSHA.MatchString(f.SHA) || f.Size < 0 || f.Size > gitBlobLimit || total+f.Size > gitImportBudget || len(data) >= gitMaxEntries {
 			continue
 		}
-		raw, e := a.gitBlob(ctx, key, repo, f.SHA)
+		raw, e := a.gitBlob(ctx, repo, f.SHA)
 		if e != nil {
 			return nil, 502, e
 		}
@@ -377,7 +391,7 @@ func (a *App) importGitSnapshot(ctx context.Context, u user, c, repo, branch str
 		return nil, 500, errors.New("Could not save Git snapshot")
 	}
 	keep = true
-	return map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": len(written), "skipped": len(entries) - len(written), "sha": head, "kind": "snapshot"}, 201, nil
+	return map[string]any{"repo": repo, "branch": branch, "expected_head": head, "imported": len(written), "skipped": len(entries) - len(written), "sha": head, "kind": "snapshot", "can_write": a.cfg.gitRepos[repo]}, 201, nil
 }
 func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	var s gitState
@@ -386,13 +400,13 @@ func (a *App) gitBase(ctx context.Context, u user, c string) (gitState, error) {
 	if e != nil {
 		return s, e
 	}
-	if !a.cfg.gitRepos[s.Repo] || !gitBranchValid(s.Branch) || !gitSHA.MatchString(s.Head) || json.Unmarshal(raw, &s.Manifest) != nil {
+	if !gitRepoValid(s.Repo) || !gitBranchValid(s.Branch) || !gitSHA.MatchString(s.Head) || json.Unmarshal(raw, &s.Manifest) != nil {
 		return s, errors.New("GitHub workspace is disabled or unreadable")
 	}
 	return s, nil
 }
 func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitStatus, error) {
-	out := gitStatus{Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
+	out := gitStatus{CanWrite: a.cfg.gitRepos[s.Repo], Repo: s.Repo, Branch: s.Branch, ExpectedHead: s.Head, Changes: []gitChange{}}
 	dir := owner + "/" + c
 	entries, e := a.fileEntries(dir)
 	if e != nil {
@@ -403,6 +417,10 @@ func (a *App) previewGit(ctx context.Context, owner, c string, s gitState) (gitS
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00", owner, c, s.Repo, s.Branch, s.Head)
 	total := 0
 	for _, f := range entries {
+		if !sourceVisible(f.Name) {
+			out.Changes = append(out.Changes, gitChange{Name: f.Name, Status: "protected"})
+			continue
+		}
 		if f.Size > gitBlobLimit {
 			out.Changes = append(out.Changes, gitChange{Name: f.Name, Status: "too_large"})
 			continue
@@ -522,41 +540,11 @@ func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 		if ch.Name != n || (ch.Status != "modified" && ch.Status != "new") {
 			continue
 		}
-		var old []byte
-		sha := s.Manifest[n]
-		if ch.original != "" {
-			sha = ch.original
-		}
-		if sha != "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-			defer cancel()
-			key, e := a.gitKey(ctx, u.ID)
-			if e != nil {
-				fail(w, 500, "Could not decrypt GitHub access token")
-				return
-			}
-			if e = a.gitPublic(ctx, key, s.Repo); e != nil {
-				fail(w, 502, e.Error())
-				return
-			}
-			old, e = a.gitBlob(ctx, key, s.Repo, sha)
-			if e != nil {
-				fail(w, 502, e.Error())
-				return
-			}
-		}
-		// Diff complexity is bounded independently of normal file limits.
-		if !reviewableGitDiff(old, ch.data) {
-			fail(w, 422, "Text diff unavailable for this file")
-			return
-		}
-		from := "a/" + n
-		if ch.Status == "new" {
-			from = "/dev/null"
-		}
-		diff, e := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{A: difflib.SplitLines(string(old)), B: difflib.SplitLines(string(ch.data)), FromFile: from, ToFile: "b/" + n, Context: 3})
-		if e != nil {
-			fail(w, 500, "Could not produce text diff")
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		diff, err := a.gitChangeDiff(ctx, s, ch)
+		if err != nil {
+			fail(w, 422, err.Error())
 			return
 		}
 		reply(w, 200, map[string]string{"diff": diff})
@@ -565,12 +553,51 @@ func (a *App) gitDiff(w http.ResponseWriter, r *http.Request, u user) {
 	fail(w, 404, "No diff for this file")
 }
 
+func (a *App) gitChangeDiff(ctx context.Context, s gitState, ch gitChange) (string, error) {
+	var old []byte
+	oid := s.Manifest[ch.Name]
+	if ch.original != "" {
+		oid = ch.original
+	}
+	from := "a/" + ch.Name
+	if ch.Status == "new" {
+		from = "/dev/null"
+	} else if ch.Status != "modified" || !gitSHA.MatchString(oid) {
+		return "", errors.New("No reviewable text diff for this file")
+	}
+	if oid != "" {
+		if err := a.gitPublic(ctx, s.Repo); err != nil {
+			return "", err
+		}
+		var err error
+		old, err = a.gitBlob(ctx, s.Repo, oid)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !reviewableGitDiff(old, ch.data) {
+		return "", errors.New("Text diff unavailable for this file")
+	}
+	diff := gitUnifiedText(old, ch.data, from, "b/"+ch.Name)
+	if diff == "" {
+		if ch.Status != "new" || len(ch.data) != 0 {
+			return "", errors.New("No reviewable text diff for this file")
+		}
+		// A zero-byte addition changes the tree without any line-level hunk.
+		return "diff --git a/" + ch.Name + " b/" + ch.Name + "\nnew file mode 100644\n", nil
+	}
+	return diff, nil
+}
+
 type gitAddition struct {
 	Path     string `json:"path"`
 	Contents string `json:"contents"`
 }
 
 func (a *App) commitGit(ctx context.Context, key string, s gitState, headline string, changes []gitChange) (string, error) {
+	if !a.cfg.gitRepos[s.Repo] {
+		return "", errors.New("Publication is not enabled for this repository")
+	}
 	adds := []gitAddition{}
 	for _, ch := range changes {
 		if ch.Status != "new" && ch.Status != "modified" {
@@ -581,7 +608,7 @@ func (a *App) commitGit(ctx context.Context, key string, s gitState, headline st
 	if len(adds) == 0 {
 		return "", errors.New("No eligible Git changes to commit")
 	}
-	if e := a.gitPublic(ctx, key, s.Repo); e != nil {
+	if e := a.gitPublic(ctx, s.Repo); e != nil {
 		return "", e
 	}
 	const query = `mutation GoLoomCommit($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }`
@@ -634,6 +661,10 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 404, "No enabled GitHub workspace snapshot")
 		return
 	}
+	if !a.cfg.gitRepos[s.Repo] {
+		fail(w, 403, "This public repository is read-only; publication is not enabled for it")
+		return
+	}
 	p, e := a.previewGit(r.Context(), u.ID, c, s)
 	if e != nil {
 		fail(w, 400, e.Error())
@@ -648,23 +679,13 @@ func (a *App) gitPush(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "Configure a GitHub access token to commit")
 		return
 	}
-	// Recheck the original pinned blob. An unavailable diff must never turn
-	// the checkbox into consent to publish unseen nested changes.
-	publicChecked := false
+	// Do not publish bytes that the human review surface cannot display.
 	for _, ch := range p.Changes {
-		if ch.original == "" || ch.Status != "modified" || !strings.Contains(ch.Name, "/") {
+		if ch.Status != "new" && ch.Status != "modified" {
 			continue
 		}
-		if !publicChecked {
-			if err := a.gitPublic(ctx, key, s.Repo); err != nil {
-				fail(w, 409, err.Error())
-				return
-			}
-			publicChecked = true
-		}
-		old, err := a.gitBlob(ctx, key, s.Repo, ch.original)
-		if err != nil || !reviewableGitDiff(old, ch.data) {
-			fail(w, 422, "Text diff unavailable for this file")
+		if _, err := a.gitChangeDiff(ctx, s, ch); err != nil {
+			fail(w, 422, err.Error())
 			return
 		}
 	}

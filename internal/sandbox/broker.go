@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	maxFiles  = 32
+	maxFiles  = 50
 	maxFile   = 12 << 20
 	maxTotal  = 24 << 20
 	maxSource = 32 << 10

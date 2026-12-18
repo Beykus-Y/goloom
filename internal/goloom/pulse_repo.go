@@ -59,15 +59,15 @@ func sourceText(b []byte) bool {
 
 // A single lookup is bounded to one public-repository check, one commit,
 // at most eight nonrecursive trees and one blob. Only GitHub's fixed API is used.
-func (a *App) sourceTree(ctx context.Context, key string, s gitState, folder string) ([]gitEntry, error) {
+func (a *App) sourceTree(ctx context.Context, s gitState, folder string) ([]gitEntry, error) {
 	if folder != "" && !sourcePath(folder) {
 		return nil, errors.New("invalid source directory")
 	}
-	if e := a.gitPublic(ctx, key, s.Repo); e != nil {
+	if e := a.gitPublic(ctx, s.Repo); e != nil {
 		return nil, e
 	}
 	var commit struct{ Tree struct{ SHA string } }
-	if e := a.gitJSON(ctx, key, http.MethodGet, "/repos/"+s.Repo+"/git/commits/"+s.Head, nil, &commit); e != nil {
+	if e := a.gitJSON(ctx, "", http.MethodGet, "/repos/"+s.Repo+"/git/commits/"+s.Head, nil, &commit); e != nil {
 		return nil, e
 	}
 	oid := commit.Tree.SHA
@@ -83,7 +83,7 @@ func (a *App) sourceTree(ctx context.Context, key string, s gitState, folder str
 			Tree      []gitEntry
 			Truncated bool
 		}
-		if e := a.gitJSON(ctx, key, http.MethodGet, "/repos/"+s.Repo+"/git/trees/"+oid, nil, &page); e != nil {
+		if e := a.gitJSON(ctx, "", http.MethodGet, "/repos/"+s.Repo+"/git/trees/"+oid, nil, &page); e != nil {
 			return nil, e
 		}
 		if page.Truncated || len(page.Tree) > 5000 {
@@ -108,11 +108,7 @@ func (a *App) browseSource(ctx context.Context, u user, s gitState, folder strin
 	if offset < 0 || offset > 5000 {
 		return nil, errors.New("invalid directory offset")
 	}
-	key, e := a.gitKey(ctx, u.ID)
-	if e != nil {
-		return nil, errors.New("GitHub access unavailable")
-	}
-	tree, e := a.sourceTree(ctx, key, s, folder)
+	tree, e := a.sourceTree(ctx, s, folder)
 	if e != nil {
 		return nil, e
 	}
@@ -141,7 +137,7 @@ func (a *App) browseSource(ctx context.Context, u user, s gitState, folder strin
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	start := min(offset, len(out))
 	end := min(start+sourcePageSize, len(out))
-	result := map[string]any{"kind": "snapshot", "repo": s.Repo, "ref": s.Branch, "sha": s.Head, "directory": folder, "entries": out[start:end]}
+	result := map[string]any{"kind": "snapshot", "can_write": a.cfg.gitRepos[s.Repo], "repo": s.Repo, "ref": s.Branch, "sha": s.Head, "directory": folder, "entries": out[start:end]}
 	if end < len(out) {
 		result["next_offset"] = end
 	}
@@ -157,7 +153,7 @@ func (a *App) readSource(ctx context.Context, u user, chat, name string) ([]byte
 	}
 	s, e := a.gitBase(ctx, u, chat)
 	if e != nil {
-		return nil, "", s, errors.New("open an allowed repository in this chat first")
+		return nil, "", s, errors.New("open a public repository in this chat first")
 	}
 	var raw []byte
 	var oid string
@@ -171,17 +167,13 @@ func (a *App) readSource(ctx context.Context, u user, chat, name string) ([]byte
 	if !errors.Is(e, pgx.ErrNoRows) {
 		return nil, "", s, errors.New("could not load snapshot edit")
 	}
-	key, e := a.gitKey(ctx, u.ID)
-	if e != nil {
-		return nil, "", s, errors.New("GitHub access unavailable")
-	}
-	tree, e := a.sourceTree(ctx, key, s, path.Dir(name))
+	tree, e := a.sourceTree(ctx, s, path.Dir(name))
 	if e != nil {
 		return nil, "", s, e
 	}
 	for _, v := range tree {
 		if v.Path == path.Base(name) && sourceBlob(v) {
-			raw, e := a.gitBlob(ctx, key, s.Repo, v.SHA)
+			raw, e := a.gitBlob(ctx, s.Repo, v.SHA)
 			if e != nil {
 				return nil, "", s, e
 			}
@@ -234,6 +226,12 @@ func (a *App) editSource(ctx context.Context, u user, chat, name, old, replaceme
 		return out, errors.New("edit conflict; exact match must occur once")
 	}
 	data := []byte(before[:i] + replacement + before[i+len(old):])
+	return a.saveSourceEdit(ctx, u, chat, name, raw, oid, s, data)
+}
+
+// Commit a prepared edit only against the exact head and source bytes read.
+func (a *App) saveSourceEdit(ctx context.Context, u user, chat, name string, raw []byte, oid string, s gitState, data []byte) (fileEntry, error) {
+	var out fileEntry
 	if !nestedEditReviewable(raw) || !nestedEditReviewable(data) {
 		return out, errors.New("nested edit is too large for exact review")
 	}
