@@ -92,7 +92,7 @@ func runArgs(name, image string) []string {
 		"--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=256m", "--memory-swap=256m", "--cpus=0.50",
 		"--log-driver=none", "--ulimit=nofile=256:512", "--user=10001:10001",
 		"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777,nr_inodes=320",
-		"--tmpfs=/workspace:rw,noexec,nosuid,nodev,size=32m,uid=10001,gid=10001,mode=0700,nr_inodes=320",
+		"--tmpfs=/workspace:rw,noexec,nosuid,nodev,size=32m,uid=10001,gid=10001,mode=0700,nr_inodes=8192",
 		"--workdir=/workspace", "--entrypoint=/usr/local/bin/python", image, "-I", "/usr/local/lib/goloom_worker.py",
 	}
 }

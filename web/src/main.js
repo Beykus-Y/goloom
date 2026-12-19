@@ -732,7 +732,8 @@ function renderApprovals() {
 }
 function sandboxAccess(data) {
   const ids=Array.isArray(data.artifacts)?data.artifacts.filter(a=>typeof a==='string').slice(0,4):[];
-  return data.network==='artifacts'?'Зависимости: '+(ids.join(', ')||'из списка сервера')+'. Без прямого доступа в интернет.':'Без сети.';
+  const mode=data.network==='artifacts'?'Зависимости: '+(ids.join(', ')||'из списка сервера')+'. Без прямого доступа в интернет.':'Без сети.';
+  return /^[a-f0-9]{40}$/.test(data.clone?.commit??'')?mode+' Снимок в /workspace/repo: '+data.clone.commit+'.':mode;
 }
 function sandboxTrace(data) {
   const details=element('details','sandbox-result');
@@ -744,7 +745,7 @@ function sandboxRequest(id,data) {
   if (typeof data?.id!=='string' || typeof data?.source!=='string' ||
       !['bash_exec','python_exec'].includes(data.tool)) return;
   const timeout=Math.min(300,Math.max(1,Number(data.expires_in_seconds)||1));
-  const client={id:data.id,chat:id,source:data.source,tool:data.tool,network:data.network,artifacts:data.artifacts,skill:data.skill==='bash-check'?data.skill:'',expires:Date.now()+1000*timeout};
+  const client={id:data.id,chat:id,source:data.source,tool:data.tool,network:data.network,artifacts:data.artifacts,clone:data.clone,skill:data.skill==='bash-check'?data.skill:'',expires:Date.now()+1000*timeout};
   state.approvals.set(id,client);
   if (state.active===id) {renderApprovals(); scrollFeed(true);}
   setTimeout(()=>{
@@ -765,6 +766,7 @@ function sandboxResult(id,data,output) {
     denied:'Песочница: запуск отклонён',
   }[data.state] ?? 'Песочница: результат';
   details.append(element('summary',null,summary));
+  if (/^[a-f0-9]{40}$/.test(data.clone_loaded?.commit??'')) details.append(element('p','muted','Снимок в /workspace/repo: '+data.clone_loaded.commit+' · файлов: '+data.clone_loaded.files));
   if (client?.id===data.id) {
     details.append(element('p','muted',client.tool==='python_exec'?'Код Python':'Код Bash'),element('pre','sandbox-output',client.source));
   }

@@ -201,6 +201,8 @@ func (a *App) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS providers (id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, name text NOT NULL, kind text NOT NULL, base_url text NOT NULL, model text NOT NULL, secret bytea NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS provider_model_choices (owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider_id text NOT NULL REFERENCES providers(id) ON DELETE CASCADE, models jsonb NOT NULL DEFAULT '[]', PRIMARY KEY(owner_id,provider_id))`,
 		`CREATE TABLE IF NOT EXISTS git_profiles (user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, author_name text NOT NULL DEFAULT '', author_email text NOT NULL DEFAULT '', secret bytea)`,
+		`CREATE TABLE IF NOT EXISTS repo_clones (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, ref text NOT NULL, commit_sha text NOT NULL, digest text NOT NULL, files integer NOT NULL CHECK(files BETWEEN 1 AND 3000), expanded integer NOT NULL CHECK(expanded BETWEEN 0 AND 20971520), archive bytea NOT NULL CHECK(octet_length(archive)<=8388608))`,
+		`CREATE INDEX IF NOT EXISTS repo_clones_owner ON repo_clones(user_id)`,
 		`CREATE TABLE IF NOT EXISTS git_workspaces (chat_id text PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, repo text NOT NULL, branch text NOT NULL, head text NOT NULL, manifest jsonb NOT NULL)`,
 		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS isolated boolean NOT NULL DEFAULT false`,
 		`ALTER TABLE git_workspaces ADD COLUMN IF NOT EXISTS workflow_mode text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_base text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS workflow_branches text[] NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS workflow_pending text NOT NULL DEFAULT ''`,
@@ -241,6 +243,8 @@ func (a *App) Handler() http.Handler {
 	m.Handle("POST /api/auth/logout", a.auth(a.logout))
 	m.Handle("GET /api/git/settings", a.auth(a.gitSettings))
 	m.Handle("PUT /api/git/settings", a.auth(a.gitSettings))
+	m.Handle("POST /api/chats/{chat}/git/clone", a.auth(a.repoCloneHTTP))
+	m.Handle("DELETE /api/chats/{chat}/git/clone", a.auth(a.repoCloneHTTP))
 	m.Handle("POST /api/chats/{chat}/git/import", a.auth(a.gitImport))
 	for _, method := range []string{"GET", "PUT", "POST"} {
 		m.Handle(method+" /api/chats/{chat}/git/workflow", a.auth(a.gitWorkflowHTTP))

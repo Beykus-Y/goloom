@@ -25,12 +25,20 @@ type sandboxRequest struct {
 	Tool   string `json:"tool"`
 	Source string `json:"source"`
 }
+type sandboxCloneProof struct {
+	SHA256 string `json:"sha256"`
+	Commit string `json:"commit"`
+	Files  int    `json:"files"`
+	Bytes  int    `json:"bytes"`
+}
+
 type sandboxResult struct {
-	Stdout    string      `json:"stdout"`
-	Stderr    string      `json:"stderr"`
-	ExitCode  int         `json:"exit_code"`
-	Truncated bool        `json:"truncated"`
-	Files     []fileEntry `json:"changed_files"`
+	Stdout      string             `json:"stdout"`
+	Stderr      string             `json:"stderr"`
+	ExitCode    int                `json:"exit_code"`
+	Truncated   bool               `json:"truncated"`
+	Files       []fileEntry        `json:"changed_files"`
+	CloneLoaded *sandboxCloneProof `json:"clone_loaded,omitempty"`
 }
 
 func validateSandboxConfig(c Config) error {
@@ -93,6 +101,10 @@ func (a *App) isolatedSandboxRoot(owner, chat string) (string, error) {
 }
 
 func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandboxRequest, expectedRevision ...int64) (sandboxResult, int, error) {
+	return a.runSandboxWithClone(ctx, u, chat, input, nil, expectedRevision...)
+}
+
+func (a *App) runSandboxWithClone(ctx context.Context, u user, chat string, input sandboxRequest, approvedClone *sandboxCloneProof, expectedRevision ...int64) (sandboxResult, int, error) {
 	var out sandboxResult
 	if a.sandbox == nil {
 		return out, 503, errors.New("Sandbox is not configured")
@@ -118,8 +130,19 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	if len(expectedRevision) > 0 && p.Revision != expectedRevision[0] {
 		return out, 409, errors.New("Sandbox preferences changed; submit the command again")
 	}
+	clone, e := a.loadRepoClone(ctx, u, chat)
+	if e != nil {
+		return out, 409, errors.New("Could not load the saved repository checkout; run repo_clone again")
+	}
+	var cloneProof sandboxCloneProof
+	if clone != nil {
+		cloneProof = sandboxCloneProof{clone.SHA256, clone.Commit, clone.Files, clone.Bytes}
+	}
+	if approvedClone != nil && *approvedClone != cloneProof {
+		return out, 409, errors.New("Repository checkout changed; submit the command for approval again")
+	}
 	var files []sandboxSource
-	rows, e := a.db.Query(ctx, `SELECT w.repo,e.path,e.body,w.isolated FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
+	rows, e := a.db.Query(ctx, `SELECT w.repo,w.head,e.path,e.base_blob,e.body,w.isolated FROM git_source_edits e JOIN git_workspaces w USING(chat_id) WHERE w.user_id=$1 AND w.chat_id=$2 ORDER BY e.path`, u.ID, chat)
 	if e != nil {
 		return out, 500, errors.New("Could not load sandbox source selection")
 	}
@@ -128,13 +151,21 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	isolatedRoot := ""
 	for rows.Next() {
 		var isolated bool
-		var repo string
+		var repo, head, baseBlob string
 		var f sandboxSource
-		if e := rows.Scan(&repo, &f.Name, &f.Data, &isolated); e != nil {
+		if e := rows.Scan(&repo, &head, &f.Name, &baseBlob, &f.Data, &isolated); e != nil {
 			return out, 500, errors.New("Could not load sandbox source selection")
 		}
 		if !gitRepoValid(repo) {
 			return out, 422, errors.New("Invalid sandbox source repository")
+		}
+		if clone != nil {
+			// A checkout tests exactly one Git commit. Never shadow it with
+			// older or locally edited sparse selections and claim that SHA.
+			if head != clone.Commit || blobID(f.Data) != baseBlob {
+				return out, 409, errors.New("The chat has uncommitted changes or selected files from another commit. Test this checkout in a clean chat or commit those changes first.")
+			}
+			continue
 		}
 		if isolated {
 			if !sourcePath(f.Name) {
@@ -195,12 +226,16 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN chats c ON c.user_id=u.id WHERE u.id=$1 AND c.id=$2 AND s.id=$3 AND s.expires_at>clock_timestamp() AND s.generation=u.session_generation AND NOT u.blocked AND c.sandbox_pref_revision=$4)`, u.ID, chat, u.sessionID, p.Revision).Scan(&current); err != nil || !current {
 		return out, 409, errors.New("Sandbox session or preferences changed; submit the command again")
 	}
-	payload, _ := json.Marshal(struct {
+	payload, e := json.Marshal(struct {
 		UserID  string          `json:"user_id"`
 		ChatID  string          `json:"chat_id"`
 		Sources []sandboxSource `json:"sources,omitempty"`
+		Clone   *repoCloneInput `json:"clone,omitempty"`
 		sandboxRequest
-	}{u.ID, chat, files, input})
+	}{u.ID, chat, files, clone, input})
+	if e != nil {
+		return out, 500, errors.New("Could not encode sandbox request")
+	}
 	request, e := http.NewRequestWithContext(ctx, "POST", "http://sandbox/run", bytes.NewReader(payload))
 	if e != nil {
 		return out, 500, errors.New("Could not create sandbox request")
@@ -224,6 +259,9 @@ func (a *App) runSandbox(ctx context.Context, u user, chat string, input sandbox
 	d := json.NewDecoder(io.LimitReader(res.Body, (312<<10)+1))
 	if d.Decode(&out) != nil || d.Decode(&struct{}{}) != io.EOF || len(out.Stdout)+len(out.Stderr) > 64<<10 || out.ExitCode < -64 || out.ExitCode > 255 || len(out.Files) > maxFiles {
 		return sandboxResult{}, 502, errors.New("Invalid sandbox response")
+	}
+	if (clone == nil && out.CloneLoaded != nil) || (clone != nil && (out.CloneLoaded == nil || *out.CloneLoaded != cloneProof)) {
+		return sandboxResult{}, 409, errors.New("Sandbox did not attest the requested Git checkout; rebuild the worker and broker")
 	}
 	for _, f := range out.Files {
 		if !fileName(f.Name) || f.Size < 0 || f.Size > maxFile {
@@ -273,15 +311,16 @@ func (a *App) sandboxApprove(w http.ResponseWriter, r *http.Request, u user) {
 }
 
 type sandboxEvent struct {
-	ID        string      `json:"id"`
-	Tool      string      `json:"tool"`
-	State     string      `json:"state"`
-	Stdout    string      `json:"stdout"`
-	Stderr    string      `json:"stderr"`
-	ExitCode  *int        `json:"exit_code"`
-	Truncated bool        `json:"truncated"`
-	Files     []fileEntry `json:"files"`
-	Error     string      `json:"error,omitempty"`
+	ID          string             `json:"id"`
+	Tool        string             `json:"tool"`
+	State       string             `json:"state"`
+	Stdout      string             `json:"stdout"`
+	Stderr      string             `json:"stderr"`
+	ExitCode    *int               `json:"exit_code"`
+	Truncated   bool               `json:"truncated"`
+	Files       []fileEntry        `json:"files"`
+	Error       string             `json:"error,omitempty"`
+	CloneLoaded *sandboxCloneProof `json:"clone_loaded,omitempty"`
 }
 
 func (a *App) sandboxTool(ctx context.Context, s streamEvent, u user, chat string, t toolCall) (string, []fileEntry) {
@@ -325,7 +364,16 @@ func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, ch
 	if err = a.validSandboxPrefs(p.sandboxPreferences); err != nil {
 		return "Error: " + err.Error(), nil
 	}
+	meta, err := a.repoCloneMeta(ctx, u, chat)
+	if err != nil {
+		return "Error: cannot verify repository checkout for approval", nil
+	}
+	var approvedClone sandboxCloneProof
 	approval := map[string]any{"id": key, "tool": input.Tool, "source": input.Source, "network": p.Network, "artifacts": p.Artifacts}
+	if meta != nil {
+		approvedClone = sandboxCloneProof{meta.SHA256, meta.Commit, meta.Files, meta.Bytes}
+		approval["clone"] = approvedClone
+	}
 	if skill != "" {
 		approval["skill"] = skill
 	}
@@ -369,7 +417,7 @@ func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, ch
 	if ctx.Err() != nil {
 		return "Error: request ended before execution", nil
 	}
-	out, _, e := a.runSandbox(ctx, u, chat, input, p.Revision)
+	out, _, e := a.runSandboxWithClone(ctx, u, chat, input, &approvedClone, p.Revision)
 	if e != nil {
 		event.State = "failed"
 		event.Error = e.Error()
@@ -381,5 +429,6 @@ func (a *App) sandboxToolForSkill(ctx context.Context, s streamEvent, u user, ch
 		event.Error = fmt.Sprintf("Script exited with code %d", out.ExitCode)
 	}
 	event.Stdout, event.Stderr, event.ExitCode, event.Files, event.Truncated = out.Stdout, out.Stderr, &out.ExitCode, out.Files, out.Truncated
+	event.CloneLoaded = out.CloneLoaded
 	return sendResult()
 }

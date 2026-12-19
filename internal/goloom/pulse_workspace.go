@@ -24,7 +24,7 @@ func (a *App) pulseWorkspaceSpecs() []toolSpec {
 	p := open.Function.Parameters["properties"].(map[string]any)
 	p["path"] = map[string]any{"type": "string"}
 	p["offset"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 5000}
-	tools := []toolSpec{open,
+	tools := []toolSpec{open, cloneSpec(),
 		spec("workspace_info", "Show the virtual working directory (/workspace) and this chat's top-level files. No host paths."),
 		spec("workspace_image", "Inspect a stored PNG/JPEG by basename from workspace_info. Actual image pixels arrive in the MCP tool result content, not text: inspect each image block. Only this chat; no host paths, directories or URLs.", "path"),
 		read,
@@ -98,6 +98,8 @@ func (a *App) pulseWorkspaceTool(ctx context.Context, u user, chat string, t too
 		return toolJSON(map[string]any{"cwd": "/workspace", "files": entries}), nil
 	case "execute_skill":
 		return a.invokeSkill(ctx, u, chat, t.Function.Args, true, nil)
+	case "repo_clone":
+		return a.repoCloneTool(ctx, u, chat, t.Function.Args), nil
 	case "repo_open":
 		var in struct {
 			Repo   string `json:"repo"`
@@ -300,7 +302,7 @@ func (a *App) pulseBoundSandbox(owner, chat, result string) string {
 		}
 		return t[:900] + "\n[... output shortened ...]\n" + t[len(t)-900:]
 	}
-	return toolJSON(map[string]any{"job_id": ev.ID, "state": ev.State, "exit_code": ev.ExitCode, "stdout": excerpt(ev.Stdout), "stderr": excerpt(ev.Stderr), "log_path": name, "truncated": true, "files": ev.Files})
+	return toolJSON(map[string]any{"job_id": ev.ID, "state": ev.State, "exit_code": ev.ExitCode, "stdout": excerpt(ev.Stdout), "stderr": excerpt(ev.Stderr), "log_path": name, "truncated": true, "files": ev.Files, "clone_loaded": ev.CloneLoaded})
 }
 
 func pulseLogPath(name string) bool {

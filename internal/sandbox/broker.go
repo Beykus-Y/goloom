@@ -38,6 +38,7 @@ type Request struct {
 	Tool    string `json:"tool"`
 	Source  string `json:"source"`
 	Sources []File `json:"sources,omitempty"`
+	Clone   *Clone `json:"clone,omitempty"`
 }
 type File struct {
 	Name string `json:"name"`
@@ -48,19 +49,21 @@ type Input struct {
 	Source  string `json:"source"`
 	Files   []File `json:"files"`
 	Sources []File `json:"sources,omitempty"`
+	Clone   *Clone `json:"clone,omitempty"`
 }
 type FileInfo struct {
 	Name string `json:"name"`
 	Size int    `json:"size"`
 }
 type Result struct {
-	Stdout        string     `json:"stdout"`
-	Stderr        string     `json:"stderr"`
-	ExitCode      int        `json:"exit_code"`
-	Truncated     bool       `json:"truncated"`
-	Files         []File     `json:"files,omitempty"`
-	Changed       []FileInfo `json:"changed_files,omitempty"`
-	SourcesLoaded int        `json:"source_files_loaded,omitempty"`
+	Stdout        string        `json:"stdout"`
+	Stderr        string        `json:"stderr"`
+	ExitCode      int           `json:"exit_code"`
+	Truncated     bool          `json:"truncated"`
+	Files         []File        `json:"files,omitempty"`
+	Changed       []FileInfo    `json:"changed_files,omitempty"`
+	SourcesLoaded int           `json:"source_files_loaded,omitempty"`
+	CloneLoaded   *CloneReceipt `json:"clone_loaded,omitempty"`
 }
 type Runner interface {
 	Run(context.Context, Input) (Result, error)
@@ -280,18 +283,18 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 6<<20))
-	dec.DisallowUnknownFields()
-	var q Request
-	if dec.Decode(&q) != nil || dec.Decode(&struct{}{}) != io.EOF || !idPattern.MatchString(q.User) || !idPattern.MatchString(q.Chat) || (q.Tool != "python_exec" && q.Tool != "bash_exec") || len(q.Source) == 0 || len(q.Source) > maxSource || strings.ContainsRune(q.Source, 0) {
-		http.Error(w, "Invalid sandbox request", 400)
-		return
-	}
 	select {
 	case b.slots <- struct{}{}:
 		defer func() { <-b.slots }()
 	default:
 		http.Error(w, "Sandbox busy", 429)
+		return
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 18<<20))
+	dec.DisallowUnknownFields()
+	var q Request
+	if dec.Decode(&q) != nil || dec.Decode(&struct{}{}) != io.EOF || !idPattern.MatchString(q.User) || !idPattern.MatchString(q.Chat) || (q.Tool != "python_exec" && q.Tool != "bash_exec") || len(q.Source) == 0 || len(q.Source) > maxSource || strings.ContainsRune(q.Source, 0) {
+		http.Error(w, "Invalid sandbox request", 400)
 		return
 	}
 	accountInfo, err := b.root.Lstat(q.User)
@@ -325,9 +328,13 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid sandbox source selection", 422)
 		return
 	}
+	if err := validateClone(q.Clone, in, q.Sources); err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
-	res, err := b.run.Run(ctx, Input{q.Tool, q.Source, in, q.Sources})
+	res, err := b.run.Run(ctx, Input{Tool: q.Tool, Source: q.Source, Files: in, Sources: q.Sources, Clone: q.Clone})
 	if err != nil || ctx.Err() != nil {
 		http.Error(w, "Sandbox execution failed or expired", 502)
 		return
@@ -336,6 +343,20 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Older worker images silently discard the new input field.
 		http.Error(w, "Pinned sandbox image did not load selected repository sources", http.StatusConflict)
 		return
+	}
+	if q.Clone != nil && (res.CloneLoaded == nil || *res.CloneLoaded != q.Clone.CloneReceipt) {
+		http.Error(w, "Pinned sandbox image did not verify the selected repository bundle", http.StatusConflict)
+		return
+	}
+	if q.Clone == nil {
+		res.CloneLoaded = nil
+	} else {
+		for _, f := range res.Files {
+			if f.Name == "repo" {
+				http.Error(w, "Reserved repository output", 422)
+				return
+			}
+		}
 	}
 	res.SourcesLoaded = 0
 	if len(res.Stdout) > maxOutput {

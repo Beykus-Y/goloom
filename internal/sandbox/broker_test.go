@@ -38,7 +38,7 @@ func TestBrokerScopedPublication(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer b.Close()
-	payload, _ := json.Marshal(Request{u, c, "python_exec", "print('hello')", nil})
+	payload, _ := json.Marshal(Request{User: u, Chat: c, Tool: "python_exec", Source: "print('hello')"})
 	call := func(bearer string) int {
 		r := httptest.NewRequest("POST", "/run", bytes.NewReader(payload))
 		r.Header.Set("Authorization", bearer)
@@ -81,7 +81,7 @@ func TestBrokerRejectsLinkedChat(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer b.Close()
-	bts, _ := json.Marshal(Request{u, c, "bash_exec", "echo ok", nil})
+	bts, _ := json.Marshal(Request{User: u, Chat: c, Tool: "bash_exec", Source: "echo ok"})
 	r := httptest.NewRequest("POST", "/run", bytes.NewReader(bts))
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
